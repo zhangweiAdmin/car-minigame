@@ -1,0 +1,14 @@
+{
+  "name": "race-car-wechat-minigame",
+  "version": "0.1.0",
+  "private": true,
+  "description": "竞速小汽车微信小游戏",
+  "scripts": {
+    "build": "esbuild src/main.ts --bundle --format=iife --target=es2018 --outfile=game.js --legal-comments=none",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "typescript": "^5.6.3"
+  }
+}

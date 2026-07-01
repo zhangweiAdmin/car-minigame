@@ -1,0 +1,5 @@
+node_modules/
+game.js
+miniprogram_npm/
+.DS_Store
+*.log
