@@ -64,16 +64,30 @@ declare namespace WechatMinigame {
     CloudID?(cloudId: string): unknown
   }
 
+  type InnerAudioContext = {
+    src: string
+    loop: boolean
+    volume: number
+    obeyMuteSwitch?: boolean
+    playbackRate?: number
+    play(): void
+    pause(): void
+    stop(): void
+    destroy?(): void
+  }
+
   type Wx = {
     env?: { USER_DATA_PATH?: string }
     cloud?: Cloud
     createCanvas(): Canvas
+    createInnerAudioContext?(): InnerAudioContext
     getSystemInfoSync(): SystemInfo
     onTouchStart(callback: Callback<TouchEvent>): void
     onTouchMove(callback: Callback<TouchEvent>): void
     onTouchEnd(callback: Callback<TouchEvent>): void
     onTouchCancel(callback: Callback<TouchEvent>): void
     onShow?(callback: Callback<Record<string, unknown>>): void
+    onHide?(callback: Callback<Record<string, unknown>>): void
     getEnterOptionsSync?(): { shareTicket?: string; scene?: number; query?: Record<string, string> }
     showShareMenu?(options?: Record<string, unknown>): void
     updateShareMenu?(options?: Record<string, unknown>): void

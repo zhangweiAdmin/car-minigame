@@ -1,7 +1,16 @@
 import type { Rect } from '../core/math'
 
 export type SpeedMode = 'slow' | 'cruise' | 'boost'
-export type SceneMode = 'menu' | 'playing' | 'paused' | 'revive' | 'stageComplete' | 'result' | 'rank' | 'help'
+export type SceneMode =
+  | 'menu'
+  | 'playing'
+  | 'paused'
+  | 'revive'
+  | 'stageComplete'
+  | 'result'
+  | 'rank'
+  | 'help'
+  | 'profile'
 export type RunResult = 'win' | 'timeout' | 'crash'
 
 export type PlayerState = {
@@ -17,6 +26,8 @@ export type PlayerState = {
   jumpCharges: number
   jumpIgnoredVehicleId: number | null
   reviveCountLeft: number
+  reviveUsed: number
+  crashCount: number
   invincibleMs: number
   laneChangeMs: number
 }
@@ -54,6 +65,7 @@ export type SafeSnapshot = {
 export type ButtonId =
   | 'start'
   | 'help'
+  | 'profile'
   | 'rank'
   | 'pause'
   | 'resume'
@@ -69,12 +81,90 @@ export type ButtonId =
   | 'share'
   | 'closeRank'
   | 'back'
+  | 'checkIn'
+  | 'vehicle'
+  | 'color'
+  | 'claimGroupReward'
 
 export type Button = Rect & {
   id: ButtonId
   label: string
   disabled?: boolean
   variant?: 'blue' | 'orange' | 'cyan' | 'gold' | 'danger' | 'ghost' | 'success'
+  payload?: string
+}
+
+export type VehicleBrand = {
+  id: string
+  tier: number
+  name: string
+  badgeText: string
+  speedMultiplier: number
+  unlockCost: number
+}
+
+export type CarColor = {
+  id: string
+  name: string
+  hex: string
+}
+
+export type PlayerProfile = {
+  coinBalance: number
+  ownedVehicleIds: string[]
+  equippedVehicleId: string
+  selectedColorId: string
+  canCheckInToday: boolean
+  checkInStreak: number
+}
+
+export type RunRewardResult = {
+  amount: number
+  coinBalance: number
+  capped: boolean
+  alreadyClaimed?: boolean
+}
+
+export type SubmitScoreResult = {
+  accepted: boolean
+  suspicious: boolean
+  runReward?: RunRewardResult
+}
+
+export type CheckInResult = {
+  accepted: boolean
+  amount: number
+  coinBalance: number
+  checkInStreak: number
+  alreadyClaimed?: boolean
+}
+
+export type PurchaseVehicleResult = {
+  accepted: boolean
+  coinBalance: number
+  ownedVehicleIds: string[]
+  reason?: 'not_enough_coins' | 'already_owned' | 'previous_tier_required' | 'unknown_vehicle'
+}
+
+export type EquipVehicleResult = {
+  accepted: boolean
+  equippedVehicleId: string
+  selectedColorId: string
+  reason?: 'not_owned' | 'unknown_vehicle' | 'unknown_color'
+}
+
+export type GroupRewardResult = {
+  accepted: boolean
+  amount: number
+  coinBalance: number
+  rank?: number
+  participantCount?: number
+  reason?:
+    | 'missing_group'
+    | 'not_ranked'
+    | 'not_finished'
+    | 'rank_not_rewarded'
+    | 'already_claimed'
 }
 
 export type ScorePayload = {

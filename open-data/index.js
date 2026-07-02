@@ -1,5 +1,6 @@
 const SCORE_KEY = 'race_best_time'
 const MAX_RUN_MS = 240000
+const REVIVE_PENALTY_MS = 10000
 
 const canvas = sharedCanvas
 const ctx = canvas.getContext('2d')
@@ -11,10 +12,10 @@ let dpr = 1
 function resize(message) {
   logicalWidth = Number(message.width) || 390
   logicalHeight = Number(message.height) || 844
-  dpr = Number(message.dpr) || 1
-  canvas.width = Math.floor(logicalWidth * dpr)
-  canvas.height = Math.floor(logicalHeight * dpr)
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+  dpr = 1
+  canvas.width = Math.floor(logicalWidth)
+  canvas.height = Math.floor(logicalHeight)
+  ctx.setTransform(1, 0, 0, 1, 0, 0)
 }
 
 function clear() {
@@ -32,6 +33,43 @@ function roundRect(x, y, width, height, radius) {
   ctx.closePath()
 }
 
+function clamp(value, min, max) {
+  return Math.max(min, Math.min(max, value))
+}
+
+function ellipsisText(text, maxChars) {
+  const value = String(text || '')
+  return value.length > maxChars ? `${value.slice(0, Math.max(1, maxChars - 1))}…` : value
+}
+
+function wrapText(text, maxWidth) {
+  const chars = Array.from(String(text || ''))
+  const lines = []
+  let current = ''
+
+  chars.forEach((char) => {
+    const next = `${current}${char}`
+    if (current && ctx.measureText(next).width > maxWidth) {
+      lines.push(current)
+      current = char
+      return
+    }
+    current = next
+  })
+
+  if (current) lines.push(current)
+  return lines.length ? lines : ['']
+}
+
+function normalizeLines(message, maxWidth) {
+  const source = Array.isArray(message) ? message : [message]
+  const lines = []
+  source.forEach((line) => {
+    wrapText(line, maxWidth).forEach((wrappedLine) => lines.push(wrappedLine))
+  })
+  return lines
+}
+
 function drawShell(title) {
   clear()
   ctx.fillStyle = 'rgba(3, 9, 18, 0.82)'
@@ -39,8 +77,9 @@ function drawShell(title) {
 
   const panelWidth = Math.min(logicalWidth - 36, 356)
   const panelX = (logicalWidth - panelWidth) / 2
-  const panelY = Math.max(46, logicalHeight * 0.1)
-  const panelHeight = Math.min(560, logicalHeight - panelY - 124)
+  const panelY = Math.max(38, logicalHeight * 0.08)
+  const bottomReserve = clamp(logicalHeight * 0.13, 88, 124)
+  const panelHeight = Math.max(260, Math.min(560, logicalHeight - panelY - bottomReserve))
 
   ctx.fillStyle = 'rgba(9, 18, 31, 0.94)'
   roundRect(panelX, panelY, panelWidth, panelHeight, 8)
@@ -58,10 +97,19 @@ function drawShell(title) {
 
 function drawMessage(title, message) {
   const panel = drawShell(title)
+  const maxTextWidth = panel.width - 52
+  ctx.font = '700 15px sans-serif'
+  const lines = normalizeLines(message, maxTextWidth)
+  const startY = panel.y + 104 - Math.max(0, lines.length - 1) * 11
+
   ctx.fillStyle = '#a9bfd3'
   ctx.textAlign = 'center'
-  ctx.font = '600 15px sans-serif'
-  ctx.fillText(message, logicalWidth / 2, panel.y + 100)
+  ctx.textBaseline = 'middle'
+  lines.forEach((line, index) => {
+    ctx.fillText(line, logicalWidth / 2, startY + index * 24)
+  })
+
+  ctx.textBaseline = 'alphabetic'
 }
 
 function parseScore(user, key) {
@@ -76,6 +124,8 @@ function parseScore(user, key) {
       avatarUrl: user.avatarUrl || '',
       bestTimeMs: Number(value.bestTimeMs || value.elapsedMs || MAX_RUN_MS),
       elapsedMs: Number(value.elapsedMs || value.bestTimeMs || MAX_RUN_MS),
+      reviveUsed: Number(value.reviveUsed || 0),
+      rankScoreMs: Number(value.rankScoreMs || 0),
       stageReached: Number(value.stageReached || 1),
       finished: Boolean(value.finished),
       updatedAt: Number(value.updatedAt || 0),
@@ -85,9 +135,21 @@ function parseScore(user, key) {
   }
 }
 
+function scoreRankMs(score) {
+  if (score.finished) {
+    return score.rankScoreMs || score.elapsedMs + score.reviveUsed * REVIVE_PENALTY_MS
+  }
+
+  return MAX_RUN_MS + (3 - score.stageReached) * 60000 + score.reviveUsed * REVIVE_PENALTY_MS
+}
+
 function sortScores(a, b) {
   if (a.finished !== b.finished) return a.finished ? -1 : 1
-  if (a.finished && b.finished) return a.bestTimeMs - b.bestTimeMs
+  if (a.finished && b.finished) {
+    const rankDiff = scoreRankMs(a) - scoreRankMs(b)
+    if (rankDiff !== 0) return rankDiff
+    return a.elapsedMs - b.elapsedMs
+  }
   if (a.stageReached !== b.stageReached) return b.stageReached - a.stageReached
   return a.elapsedMs - b.elapsedMs
 }
@@ -100,22 +162,30 @@ function formatTime(ms) {
 function drawRankList(scores) {
   const panel = drawShell('群排行榜')
   const listX = panel.x + 18
-  let y = panel.y + 82
+  const headerY = panel.y + 82
 
   ctx.textAlign = 'left'
   ctx.font = '700 12px sans-serif'
   ctx.fillStyle = '#a9bfd3'
-  ctx.fillText('名次', listX, y)
-  ctx.fillText('玩家', listX + 54, y)
+  ctx.fillText('名次', listX, headerY)
+  ctx.fillText('玩家', listX + 54, headerY)
   ctx.textAlign = 'right'
-  ctx.fillText('成绩', panel.x + panel.width - 18, y)
+  ctx.fillText('成绩', panel.x + panel.width - 18, headerY)
 
-  y += 18
-  const visible = scores.slice(0, 10)
+  const rowHeight = 42
+  const rowGap = 8
+  const rowTop = headerY + 18
+  const rowBottom = panel.y + panel.height - 18
+  const availableHeight = Math.max(rowHeight, rowBottom - rowTop)
+  const visibleCount = Math.max(1, Math.min(10, Math.floor((availableHeight + rowGap) / (rowHeight + rowGap))))
+  const visible = scores.slice(0, visibleCount)
+
+  ctx.save()
+  roundRect(panel.x + 8, rowTop - 6, panel.width - 16, availableHeight + 12, 8)
+  ctx.clip()
 
   visible.forEach((score, index) => {
-    const rowHeight = 42
-    const rowY = y + index * (rowHeight + 8)
+    const rowY = rowTop + index * (rowHeight + rowGap)
 
     ctx.fillStyle = index < 3 ? 'rgba(255, 217, 94, 0.14)' : 'rgba(255, 255, 255, 0.06)'
     roundRect(listX - 6, rowY, panel.width - 24, rowHeight, 8)
@@ -128,20 +198,29 @@ function drawRankList(scores) {
 
     ctx.fillStyle = '#f3fbff'
     ctx.font = '700 15px sans-serif'
-    const name = String(score.nickname).slice(0, 8)
+    const name = ellipsisText(score.nickname, logicalWidth < 360 ? 6 : 8)
     ctx.fillText(name, listX + 54, rowY + 26)
 
     ctx.textAlign = 'right'
     ctx.fillStyle = score.finished ? '#53d86a' : '#a9bfd3'
     ctx.font = '800 14px sans-serif'
-    ctx.fillText(score.finished ? formatTime(score.bestTimeMs) : `阶段 ${score.stageReached}`, panel.x + panel.width - 18, rowY + 26)
+    const resultText = score.finished
+      ? `${formatTime(score.elapsedMs)} 复${score.reviveUsed}`
+      : `阶段 ${score.stageReached}`
+    ctx.fillText(resultText, panel.x + panel.width - 18, rowY + 26)
   })
+
+  ctx.restore()
 
   if (visible.length === 0) {
     ctx.textAlign = 'center'
     ctx.fillStyle = '#a9bfd3'
+    ctx.textBaseline = 'middle'
     ctx.font = '600 15px sans-serif'
-    ctx.fillText('群里还没有成绩，先跑一局吧。', logicalWidth / 2, panel.y + 132)
+    normalizeLines('群里还没有成绩，先跑一局吧。', panel.width - 52).forEach((line, index) => {
+      ctx.fillText(line, logicalWidth / 2, panel.y + 132 + index * 24)
+    })
+    ctx.textBaseline = 'alphabetic'
   }
 }
 
@@ -152,7 +231,7 @@ function renderGroupRank(message) {
   const groupid = typeof message.groupid === 'string' ? message.groupid : undefined
 
   if (!shareTicket && !groupid) {
-    drawMessage('群排行榜', '请从微信群分享卡片进入后查看群榜。')
+    drawMessage('群排行榜', ['请从微信群分享卡片进入', '再查看群排行榜。'])
     return
   }
 
@@ -171,7 +250,7 @@ function renderGroupRank(message) {
       drawRankList(scores)
     },
     fail() {
-      drawMessage('群排行榜', '群成绩读取失败，请稍后再试。')
+      drawMessage('群排行榜', ['群成绩读取失败', '请稍后再试。'])
     },
   })
 }

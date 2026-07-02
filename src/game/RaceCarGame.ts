@@ -9,17 +9,23 @@ import {
   randomBetween,
   type Rect,
 } from '../core/math'
+import { AudioManager } from '../platform/wechat/AudioManager'
 import { WechatAdapter } from '../platform/wechat/WechatAdapter'
 import type {
   BestScore,
   Button,
   ButtonId,
+  CarColor,
+  GroupRewardResult,
   PlayerState,
+  PlayerProfile,
+  RunRewardResult,
   RunResult,
   RunState,
   SafeSnapshot,
   SceneMode,
   SpeedMode,
+  VehicleBrand,
   Vehicle,
 } from './types'
 
@@ -37,6 +43,17 @@ type Layout = {
   roadHeight: number
   laneWidth: number
   playerY: number
+}
+
+type StageDifficultyConfig = (typeof GAME_CONFIG.stageDifficulty)[number]
+type EffectiveStageDifficulty = Omit<
+  StageDifficultyConfig,
+  'enemySpeed' | 'spawnMs' | 'safeDistanceUnits' | 'maxBoostSpeed'
+> & {
+  enemySpeed: { min: number; max: number }
+  spawnMs: { min: number; max: number }
+  safeDistanceUnits: number
+  maxBoostSpeed: number
 }
 
 const INITIAL_LAYOUT: Layout = {
@@ -59,15 +76,22 @@ export class RaceCarGame {
   private readonly canvas: WechatMinigame.Canvas
   private readonly ctx: CanvasRenderingContext2D
   private readonly adapter: WechatAdapter
-  private readonly buttons = new Map<ButtonId, Button>()
+  private readonly audio: AudioManager
+  private readonly buttons: Button[] = []
 
   private layout: Layout = INITIAL_LAYOUT
   private mode: SceneMode = 'menu'
   private player: PlayerState
   private run: RunState
+  private profile: PlayerProfile
   private vehicles: Vehicle[] = []
   private bestScore: BestScore | null = null
   private safeSnapshot: SafeSnapshot | null = null
+  private profileLoading: Promise<void> | null = null
+  private profileLoaded = false
+  private isStartingRun = false
+  private lastRunReward: RunRewardResult | null = null
+  private lastGroupReward: GroupRewardResult | null = null
   private activeHold: SpeedMode | null = null
   private activeHoldTouchId: number | null = null
   private lastFrameMs = 0
@@ -99,11 +123,15 @@ export class RaceCarGame {
     this.canvas = wx.createCanvas()
     this.ctx = this.canvas.getContext('2d')
     this.adapter = new WechatAdapter(this.canvas)
+    this.audio = new AudioManager()
     this.bestScore = this.adapter.loadBestScore()
+    this.profile = this.createFallbackProfile()
     this.player = this.createInitialPlayer()
     this.run = this.createInitialRun()
     this.resize()
     this.bindTouchEvents()
+    this.bindLifecycleEvents()
+    void this.refreshProfile()
   }
 
   start(): void {
@@ -112,21 +140,35 @@ export class RaceCarGame {
   }
 
   private createInitialPlayer(): PlayerState {
+    const speedMultiplier = this.vehicleSpeedMultiplier()
     return {
       laneIndex: 3,
       x: this.laneCenterX(3),
       y: this.layout.playerY,
       speedMode: 'cruise',
-      boostSpeed: GAME_CONFIG.speedUnitsPerSecond.boost,
+      boostSpeed: GAME_CONFIG.speedUnitsPerSecond.boost * speedMultiplier,
       isJumping: false,
       jumpTimerMs: 0,
       jumpInvincibleMs: 0,
       jumpAdvanceRemaining: 0,
       jumpCharges: 0,
       jumpIgnoredVehicleId: null,
-      reviveCountLeft: 3,
+      reviveCountLeft: GAME_CONFIG.totalLives - 1,
+      reviveUsed: 0,
+      crashCount: 0,
       invincibleMs: 0,
       laneChangeMs: 0,
+    }
+  }
+
+  private createFallbackProfile(): PlayerProfile {
+    return {
+      coinBalance: 0,
+      ownedVehicleIds: [GAME_CONFIG.vehicleBrands[0].id],
+      equippedVehicleId: GAME_CONFIG.vehicleBrands[0].id,
+      selectedColorId: GAME_CONFIG.carColors[0].id,
+      canCheckInToday: false,
+      checkInStreak: 0,
     }
   }
 
@@ -142,6 +184,44 @@ export class RaceCarGame {
       runId: null,
       highestStageReached: 1,
     }
+  }
+
+  private async refreshProfile(): Promise<void> {
+    if (this.profileLoading) return this.profileLoading
+
+    this.profileLoading = this.adapter.getProfile().then((profile) => {
+      if (profile) {
+        this.profile = profile
+        this.profileLoaded = true
+      }
+    }).finally(() => {
+      this.profileLoading = null
+    })
+
+    return this.profileLoading
+  }
+
+  private async ensureProfileLoaded(): Promise<void> {
+    if (this.profileLoaded) return
+    await this.refreshProfile()
+  }
+
+  private currentVehicleBrand(): VehicleBrand {
+    return (
+      GAME_CONFIG.vehicleBrands.find((vehicle) => vehicle.id === this.profile.equippedVehicleId) ??
+      GAME_CONFIG.vehicleBrands[0]
+    )
+  }
+
+  private currentCarColor(): CarColor {
+    return (
+      GAME_CONFIG.carColors.find((color) => color.id === this.profile.selectedColorId) ??
+      GAME_CONFIG.carColors[0]
+    )
+  }
+
+  private vehicleSpeedMultiplier(): number {
+    return this.currentVehicleBrand().speedMultiplier
   }
 
   private bindTouchEvents(): void {
@@ -160,6 +240,25 @@ export class RaceCarGame {
     wx?.onTouchCancel((event) => {
       for (const touch of event.changedTouches) {
         this.releaseHoldButton(this.touchId(touch))
+      }
+    })
+  }
+
+  private bindLifecycleEvents(): void {
+    wx?.onHide?.(() => {
+      this.audio.pauseAll()
+      if (this.mode !== 'playing') return
+      this.releaseHoldButton()
+      this.mode = 'paused'
+      this.run.isPaused = true
+      this.showNotice('已自动暂停')
+    })
+
+    wx?.onShow?.(() => {
+      this.lastFrameMs = Date.now()
+      this.resize()
+      if (this.mode === 'rank' && this.rankOpened) {
+        this.adapter.showGroupRank(this.layout.width, this.layout.height, this.layout.dpr)
       }
     })
   }
@@ -229,12 +328,14 @@ export class RaceCarGame {
     } else if (this.mode === 'menu') {
       this.roadOffset += dtMs * 0.06
     }
+
+    this.syncAudio()
   }
 
   private updatePlaying(dtMs: number): void {
     const dt = dtMs / 1000
     this.run.elapsedMs += dtMs
-    this.roadOffset += this.currentPlayerSpeed() * dt * GAME_CONFIG.worldToPx
+    this.roadOffset += this.distanceToVisualPx(this.currentPlayerSpeed() * dt)
     this.player.invincibleMs = Math.max(0, this.player.invincibleMs - dtMs)
 
     this.updateBoost(dt)
@@ -264,7 +365,7 @@ export class RaceCarGame {
 
     this.run.totalDistance += distanceDelta
     this.run.stageDistance += distanceDelta
-    if (syncRoad) this.roadOffset += distanceDelta * GAME_CONFIG.worldToPx
+    if (syncRoad) this.roadOffset += this.distanceToVisualPx(distanceDelta)
 
     while (this.run.stageIndex < GAME_CONFIG.stageDistances.length) {
       const target = GAME_CONFIG.stageDistances[this.run.stageIndex]
@@ -286,13 +387,13 @@ export class RaceCarGame {
   private updateBoost(dt: number): void {
     if (this.player.speedMode === 'boost') {
       this.player.boostSpeed = Math.min(
-        GAME_CONFIG.maxBoostSpeed,
+        this.currentStageDifficulty().maxBoostSpeed * this.vehicleSpeedMultiplier(),
         this.player.boostSpeed + GAME_CONFIG.boostAccelerationPerSecond * dt,
       )
       return
     }
 
-    this.player.boostSpeed = GAME_CONFIG.speedUnitsPerSecond.boost
+    this.player.boostSpeed = GAME_CONFIG.speedUnitsPerSecond.boost * this.vehicleSpeedMultiplier()
   }
 
   private updateJump(dtMs: number): void {
@@ -337,7 +438,7 @@ export class RaceCarGame {
     this.spawnTimerMs += dtMs
     if (this.spawnTimerMs >= this.nextSpawnMs) {
       this.spawnTimerMs = 0
-      this.nextSpawnMs = randomBetween(GAME_CONFIG.spawnMs.min, GAME_CONFIG.spawnMs.max)
+      this.nextSpawnMs = this.nextSpawnDelayMs()
       this.spawnVehicle()
     }
 
@@ -354,6 +455,7 @@ export class RaceCarGame {
   }
 
   private resolveTrafficSpacing(): void {
+    const difficulty = this.currentStageDifficulty()
     for (let lane = 0; lane < GAME_CONFIG.lanes; lane += 1) {
       const laneCars = this.vehicles
         .filter((vehicle) => vehicle.laneIndex === lane)
@@ -363,8 +465,8 @@ export class RaceCarGame {
         const back = laneCars[index - 1]
         const front = laneCars[index]
         const distance = front.worldY - back.worldY
-        if (distance < GAME_CONFIG.safeDistanceUnits && back.speed > front.speed) {
-          back.speed = Math.max(GAME_CONFIG.enemySpeedUnitsPerSecond.min, front.speed - 3)
+        if (distance < difficulty.safeDistanceUnits && back.speed > front.speed) {
+          back.speed = Math.max(difficulty.enemySpeed.min, front.speed - 3)
         }
       }
     }
@@ -390,6 +492,7 @@ export class RaceCarGame {
   }
 
   private spawnVehicle(): void {
+    const difficulty = this.currentStageDifficulty()
     const spawnScreenY = randomBetween(-170, -70)
     const spawnWorldY = this.worldYFromScreenY(spawnScreenY)
     const lanes = Array.from({ length: GAME_CONFIG.lanes }, (_, index) => index).sort(() => Math.random() - 0.5)
@@ -397,7 +500,7 @@ export class RaceCarGame {
     for (const laneIndex of lanes) {
       const safe = this.vehicles.every((vehicle) => {
         if (vehicle.laneIndex !== laneIndex) return true
-        return Math.abs(vehicle.worldY - spawnWorldY) > GAME_CONFIG.safeDistanceUnits
+        return Math.abs(vehicle.worldY - spawnWorldY) > difficulty.safeDistanceUnits
       })
 
       if (!safe) continue
@@ -406,7 +509,7 @@ export class RaceCarGame {
         id: this.nextVehicleId,
         laneIndex,
         worldY: spawnWorldY,
-        speed: this.randomEnemySpeed(),
+        speed: this.randomEnemySpeed(difficulty),
         color: GAME_CONFIG.colors.enemy[this.nextVehicleId % GAME_CONFIG.colors.enemy.length],
         width: this.layout.laneWidth * GAME_CONFIG.enemyCar.widthRatio,
         height: GAME_CONFIG.enemyCar.height,
@@ -417,25 +520,22 @@ export class RaceCarGame {
   }
 
   private seedInitialTraffic(): void {
-    const rows = 5
-    const minY = -120
-    const maxY = Math.max(80, this.player.y - 220)
-    const spacing = (maxY - minY) / rows
+    const difficulty = this.currentStageDifficulty()
+    const rows = GAME_CONFIG.lanes
+    const minY = -150
+    const maxY = Math.max(80, this.player.y - 280)
+    const spacing = (maxY - minY) / Math.max(1, rows)
     const lanes = Array.from({ length: GAME_CONFIG.lanes }, (_, index) => index).sort(() => Math.random() - 0.5)
 
-    for (let row = 0; row < rows; row += 1) {
+    for (let row = 0; row < rows && row < lanes.length; row += 1) {
       const laneIndex = lanes[row]
       const screenY = minY + spacing * row + randomBetween(-18, 18)
-
-      if (screenY > this.player.y - 230 && laneIndex === this.player.laneIndex) {
-        continue
-      }
 
       this.vehicles.push({
         id: this.nextVehicleId,
         laneIndex,
         worldY: this.worldYFromScreenY(screenY),
-        speed: this.randomEnemySpeed(),
+        speed: this.randomEnemySpeed(difficulty),
         color: GAME_CONFIG.colors.enemy[this.nextVehicleId % GAME_CONFIG.colors.enemy.length],
         width: this.layout.laneWidth * GAME_CONFIG.enemyCar.widthRatio,
         height: GAME_CONFIG.enemyCar.height,
@@ -465,6 +565,7 @@ export class RaceCarGame {
     this.flashMs = 150
     this.shakeMs = 220
     this.releaseHoldButton()
+    this.player.crashCount += 1
 
     if (this.player.reviveCountLeft > 0) {
       this.mode = 'revive'
@@ -507,6 +608,7 @@ export class RaceCarGame {
     }
 
     this.player.reviveCountLeft -= 1
+    this.player.reviveUsed += 1
     if (this.safeSnapshot) {
       this.run.elapsedMs = this.safeSnapshot.elapsedMs
       this.run.totalDistance = this.safeSnapshot.totalDistance
@@ -523,7 +625,11 @@ export class RaceCarGame {
     this.endJump()
     this.clearDangerAroundPlayer()
     this.mode = 'playing'
-    this.showNotice(`复活成功，还剩 ${this.player.reviveCountLeft} 次`)
+    this.showNotice(`复活成功，还可复活 ${this.player.reviveCountLeft} 次`)
+  }
+
+  private reviveUsedCount(): number {
+    return Math.min(this.player.reviveUsed, GAME_CONFIG.totalLives - 1)
   }
 
   private finishRun(result: RunResult): void {
@@ -558,32 +664,52 @@ export class RaceCarGame {
       bestTimeMs: this.bestScore?.bestTimeMs ?? elapsedMs,
       stageReached: this.run.highestStageReached,
       finished,
-      reviveUsed: 3 - this.player.reviveCountLeft,
+      reviveUsed: this.reviveUsedCount(),
       result,
       groupIdHash: this.adapter.getGroupContext()?.groupIdHash,
+    }).then((response) => {
+      if (!response?.runReward) return
+      this.lastRunReward = response.runReward
+      this.profile = {
+        ...this.profile,
+        coinBalance: response.runReward.coinBalance,
+      }
+      if (response.runReward.amount > 0) {
+        this.showNotice(`比赛金币 +${response.runReward.amount}`)
+      }
     })
   }
 
   private async startRun(): Promise<void> {
+    if (this.isStartingRun) return
+    this.isStartingRun = true
+    this.audio.unlock()
+    this.showNotice('加载车辆...')
+    await this.ensureProfileLoaded()
+
     this.mode = 'playing'
     this.rankOpened = false
+    this.lastRunReward = null
+    this.lastGroupReward = null
     this.player = this.createInitialPlayer()
     this.run = this.createInitialRun()
     this.vehicles = []
     this.safeSnapshot = null
     this.spawnTimerMs = 0
-    this.nextSpawnMs = 420
+    this.nextSpawnMs = this.nextSpawnDelayMs()
     this.noticeText = ''
     this.noticeTimerMs = 0
     this.lastSnapshotDistance = 0
     this.lastSnapshotMs = 0
     this.showNotice('冲刺开始！')
     this.seedInitialTraffic()
+    this.syncAudio()
 
     const runId = await this.adapter.startRun()
     if (this.mode === 'playing') {
       this.run.runId = runId
     }
+    this.isStartingRun = false
   }
 
   private openRank(): void {
@@ -608,7 +734,48 @@ export class RaceCarGame {
 
   private currentPlayerSpeed(): number {
     if (this.player.speedMode === 'boost') return this.player.boostSpeed
-    return GAME_CONFIG.speedUnitsPerSecond[this.player.speedMode]
+    if (this.player.speedMode === 'slow') return this.currentStageDifficulty().enemySpeed.min
+    return GAME_CONFIG.speedUnitsPerSecond[this.player.speedMode] * this.vehicleSpeedMultiplier()
+  }
+
+  private syncAudio(): void {
+    this.audio.update({
+      isPlaying: this.mode === 'playing',
+      speedMode: this.player.speedMode,
+      speed: this.currentPlayerSpeed(),
+      maxBoostSpeed: this.currentStageDifficulty().maxBoostSpeed * this.vehicleSpeedMultiplier(),
+    })
+  }
+
+  private stageDifficultyAt(stageIndex: number): StageDifficultyConfig {
+    const index = clamp(stageIndex, 0, GAME_CONFIG.stageDifficulty.length - 1)
+    return GAME_CONFIG.stageDifficulty[index]
+  }
+
+  private currentStageDifficulty(): EffectiveStageDifficulty {
+    const stage = this.stageDifficultyAt(this.run.stageIndex)
+    const previous = this.stageDifficultyAt(Math.max(0, this.run.stageIndex - 1))
+    const blendDistance = stage.blendDistanceUnits
+    const blend = blendDistance > 0 ? clamp(this.run.stageDistance / blendDistance, 0, 1) : 1
+
+    return {
+      ...stage,
+      maxBoostSpeed: lerp(previous.maxBoostSpeed, stage.maxBoostSpeed, blend),
+      enemySpeed: {
+        min: lerp(previous.enemySpeed.min, stage.enemySpeed.min, blend),
+        max: lerp(previous.enemySpeed.max, stage.enemySpeed.max, blend),
+      },
+      spawnMs: {
+        min: lerp(previous.spawnMs.min, stage.spawnMs.min, blend),
+        max: lerp(previous.spawnMs.max, stage.spawnMs.max, blend),
+      },
+      safeDistanceUnits: lerp(previous.safeDistanceUnits, stage.safeDistanceUnits, blend),
+    }
+  }
+
+  private nextSpawnDelayMs(): number {
+    const { spawnMs } = this.currentStageDifficulty()
+    return randomBetween(spawnMs.min, spawnMs.max)
   }
 
   private laneCenterX(laneIndex: number): number {
@@ -623,8 +790,24 @@ export class RaceCarGame {
     return this.run.totalDistance + (this.player.y - screenY) / GAME_CONFIG.worldToPx
   }
 
-  private randomEnemySpeed(): number {
-    return randomBetween(GAME_CONFIG.enemySpeedUnitsPerSecond.min, GAME_CONFIG.enemySpeedUnitsPerSecond.max)
+  private randomEnemySpeed(difficulty = this.currentStageDifficulty()): number {
+    const { min, max } = difficulty.enemySpeed
+    const span = max - min
+    const roll = Math.random()
+
+    if (roll < difficulty.slowBlockerChance) {
+      return randomBetween(min, min + span * 0.28)
+    }
+
+    if (roll > 1 - difficulty.fastCarChance) {
+      return randomBetween(min + span * 0.72, max)
+    }
+
+    return randomBetween(min + span * 0.25, min + span * 0.78)
+  }
+
+  private distanceToVisualPx(distance: number): number {
+    return distance * GAME_CONFIG.worldToPx * GAME_CONFIG.visualSpeedMultiplier
   }
 
   private playerVisualRect(): Rect {
@@ -707,9 +890,139 @@ export class RaceCarGame {
     }
   }
 
+  private async claimDailyCheckIn(): Promise<void> {
+    const result = await this.adapter.claimDailyCheckIn()
+    if (!result) {
+      this.showNotice('签到暂不可用')
+      return
+    }
+
+    this.profile = {
+      ...this.profile,
+      coinBalance: result.coinBalance,
+      checkInStreak: result.checkInStreak,
+      canCheckInToday: false,
+    }
+    this.showNotice(result.amount > 0 ? `签到金币 +${result.amount}` : '今天已签到')
+  }
+
+  private async selectVehicle(vehicleId: string): Promise<void> {
+    const vehicle = GAME_CONFIG.vehicleBrands.find((item) => item.id === vehicleId)
+    if (!vehicle) return
+
+    const owned = this.profile.ownedVehicleIds.includes(vehicleId)
+    if (owned) {
+      const result = await this.adapter.equipVehicle(vehicleId, this.profile.selectedColorId)
+      if (!result || !result.accepted) {
+        this.showNotice(result ? '车辆暂不可用' : '车辆保存失败')
+        return
+      }
+
+      this.profile = {
+        ...this.profile,
+        equippedVehicleId: result.equippedVehicleId,
+        selectedColorId: result.selectedColorId,
+      }
+      this.player.boostSpeed = GAME_CONFIG.speedUnitsPerSecond.boost * this.vehicleSpeedMultiplier()
+      this.showNotice(`已使用${vehicle.name}`)
+      return
+    }
+
+    const purchase = await this.adapter.purchaseVehicle(vehicleId)
+    if (!purchase) {
+      this.showNotice('兑换暂不可用')
+      return
+    }
+
+    if (!purchase.accepted) {
+      const messageByReason: Record<string, string> = {
+        not_enough_coins: '金币不足',
+        previous_tier_required: '请先兑换上一层车辆',
+        already_owned: '已经拥有这辆车',
+        unknown_vehicle: '车辆不存在',
+      }
+      this.showNotice(messageByReason[purchase.reason ?? ''] ?? '兑换失败')
+      return
+    }
+
+    this.profile = {
+      ...this.profile,
+      coinBalance: purchase.coinBalance,
+      ownedVehicleIds: purchase.ownedVehicleIds,
+    }
+
+    const equipped = await this.adapter.equipVehicle(vehicleId, this.profile.selectedColorId)
+    if (!equipped || !equipped.accepted) {
+      this.showNotice('兑换成功，使用失败')
+      return
+    }
+
+    this.profile = {
+      ...this.profile,
+      equippedVehicleId: equipped.equippedVehicleId,
+      selectedColorId: equipped.selectedColorId,
+    }
+    this.showNotice(`兑换并使用${vehicle.name}`)
+  }
+
+  private async selectColor(colorId: string): Promise<void> {
+    const color = GAME_CONFIG.carColors.find((item) => item.id === colorId)
+    if (!color) return
+
+    const previousColorId = this.profile.selectedColorId
+    this.profile = {
+      ...this.profile,
+      selectedColorId: colorId,
+    }
+
+    const result = await this.adapter.equipVehicle(this.profile.equippedVehicleId, colorId)
+    if (!result || !result.accepted) {
+      this.profile = {
+        ...this.profile,
+        selectedColorId: previousColorId,
+      }
+      this.showNotice(result ? '颜色保存失败' : '颜色暂不可用')
+      return
+    }
+
+    this.profile = {
+      ...this.profile,
+      selectedColorId: result.selectedColorId,
+    }
+    this.showNotice(`已切换${color.name}`)
+  }
+
+  private async claimGroupRankReward(): Promise<void> {
+    const result = await this.adapter.claimGroupRankReward()
+    if (!result) {
+      this.showNotice('群榜奖励暂不可用')
+      return
+    }
+
+    this.lastGroupReward = result
+    if (result.accepted) {
+      this.profile = {
+        ...this.profile,
+        coinBalance: result.coinBalance,
+      }
+      this.showNotice(`群榜金币 +${result.amount}`)
+      return
+    }
+
+    const messageByReason: Record<string, string> = {
+      missing_group: '请从微信群进入',
+      not_ranked: '今日群榜暂无成绩',
+      not_finished: '通关后才能领奖',
+      rank_not_rewarded: '当前名次暂无奖励',
+      already_claimed: '今日已领取',
+    }
+    this.showNotice(messageByReason[result.reason ?? ''] ?? '暂不可领取')
+  }
+
   private handleTouchStart(x: number, y: number, touchId: number): void {
     const button = this.hitButton(x, y)
     if (!button || button.disabled) return
+    this.audio.unlock()
 
     switch (button.id) {
       case 'start':
@@ -719,6 +1032,10 @@ export class RaceCarGame {
       case 'help':
         this.mode = 'help'
         break
+      case 'profile':
+        this.mode = 'profile'
+        void this.refreshProfile()
+        break
       case 'back':
       case 'menu':
         this.mode = 'menu'
@@ -726,16 +1043,33 @@ export class RaceCarGame {
       case 'rank':
         this.openRank()
         break
+      case 'checkIn':
+        void this.claimDailyCheckIn()
+        break
+      case 'vehicle':
+        if (button.payload) void this.selectVehicle(button.payload)
+        break
+      case 'color':
+        if (button.payload) void this.selectColor(button.payload)
+        break
+      case 'claimGroupReward':
+        void this.claimGroupRankReward()
+        break
       case 'closeRank':
         this.closeRank()
         break
       case 'pause':
-        if (this.mode === 'playing') this.mode = 'paused'
+        if (this.mode === 'playing') {
+          this.mode = 'paused'
+          this.run.isPaused = true
+          this.releaseHoldButton()
+        }
         break
       case 'resume':
         if (this.mode === 'stageComplete') {
           this.continueStage()
         } else {
+          this.run.isPaused = false
           this.mode = 'playing'
         }
         break
@@ -771,6 +1105,8 @@ export class RaceCarGame {
         })
         break
     }
+
+    this.syncAudio()
   }
 
   private releaseHoldButton(touchId?: number): void {
@@ -786,7 +1122,7 @@ export class RaceCarGame {
   }
 
   private hitButton(x: number, y: number): Button | null {
-    for (const button of Array.from(this.buttons.values()).reverse()) {
+    for (const button of [...this.buttons].reverse()) {
       if (x >= button.x && x <= button.x + button.width && y >= button.y && y <= button.y + button.height) {
         return button
       }
@@ -806,7 +1142,7 @@ export class RaceCarGame {
   }
 
   private render(): void {
-    this.buttons.clear()
+    this.buttons.length = 0
     this.drawBackground()
 
     const shakeX = this.shakeMs > 0 ? Math.sin(this.shakeMs * 0.14) * 4 : 0
@@ -815,11 +1151,12 @@ export class RaceCarGame {
     this.ctx.translate(shakeX, shakeY)
     this.drawRoad()
     this.drawVehicles()
-    if (this.mode !== 'menu' && this.mode !== 'help') this.drawPlayer()
+    if (this.mode !== 'menu' && this.mode !== 'help' && this.mode !== 'profile') this.drawPlayer()
     this.ctx.restore()
 
     if (this.mode === 'menu') this.drawMenu()
     if (this.mode === 'help') this.drawHelp()
+    if (this.mode === 'profile') this.drawProfile()
     if (this.mode === 'playing') {
       this.drawHud()
       this.drawControls()
@@ -955,9 +1292,10 @@ export class RaceCarGame {
       -rect.height / 2,
       rect.width,
       rect.height,
-      GAME_CONFIG.colors.playerCar,
+      this.currentCarColor().hex,
       true,
       jumpLift,
+      this.currentVehicleBrand().badgeText,
     )
     this.ctx.restore()
   }
@@ -970,6 +1308,7 @@ export class RaceCarGame {
     color: string,
     isPlayer: boolean,
     lift: number,
+    badgeText = '',
   ): void {
     this.ctx.save()
     this.ctx.shadowColor = isPlayer ? 'rgba(39, 245, 209, 0.48)' : 'rgba(0, 0, 0, 0.36)'
@@ -998,6 +1337,18 @@ export class RaceCarGame {
     this.roundRect(x + width * 0.14, y + 5, width * 0.22, 5, 3)
     this.roundRect(x + width * 0.64, y + 5, width * 0.22, 5, 3)
     this.ctx.fill()
+
+    if (isPlayer && badgeText) {
+      this.ctx.fillStyle = 'rgba(6, 17, 31, 0.74)'
+      this.roundRect(x + width * 0.16, y + height * 0.56, width * 0.68, height * 0.18, 5)
+      this.ctx.fill()
+      this.ctx.fillStyle = '#f3fbff'
+      this.ctx.font = `900 ${Math.max(8, Math.min(11, width * 0.24))}px "Trebuchet MS", "Noto Sans SC", sans-serif`
+      this.ctx.textAlign = 'center'
+      this.ctx.textBaseline = 'middle'
+      this.ctx.fillText(badgeText, x + width / 2, y + height * 0.65)
+      this.ctx.textBaseline = 'alphabetic'
+    }
     this.ctx.restore()
   }
 
@@ -1049,7 +1400,7 @@ export class RaceCarGame {
     this.ctx.fillStyle = GAME_CONFIG.colors.textSub
     this.ctx.font = '600 12px "Noto Sans SC", sans-serif'
     this.ctx.fillText(
-      `阶段 ${this.run.stageIndex + 1}/3  ·  速度 ${Math.round(this.currentPlayerSpeed())}  ·  弹跳 ${this.player.jumpCharges}`,
+      `${this.run.stageIndex + 1}/3 ${this.currentStageDifficulty().name}  ·  速 ${Math.round(this.currentPlayerSpeed())}  ·  跳 ${this.player.jumpCharges}`,
       centerX,
       hudTop + 53,
     )
@@ -1173,7 +1524,7 @@ export class RaceCarGame {
     this.ctx.font = '600 12px "Noto Sans SC", sans-serif'
     this.ctx.fillText('阶段目标：10000m / 10000m / 10000m', width / 2, cardY + 106)
 
-    const buttonY = height - this.layout.safeBottom - 192
+    const buttonY = height - this.layout.safeBottom - 202
     this.drawButton({
       id: 'start',
       x: 34,
@@ -1183,23 +1534,195 @@ export class RaceCarGame {
       label: '开始竞速',
       variant: 'success',
     })
+    const smallGap = 8
+    const smallW = (width - 68 - smallGap * 2) / 3
     this.drawButton({
       id: 'rank',
       x: 34,
       y: buttonY + 76,
-      width: (width - 78) / 2,
+      width: smallW,
       height: 54,
       label: '群排行',
       variant: 'ghost',
     })
     this.drawButton({
-      id: 'help',
-      x: 44 + (width - 78) / 2,
+      id: 'profile',
+      x: 34 + smallW + smallGap,
       y: buttonY + 76,
-      width: (width - 78) / 2,
+      width: smallW,
+      height: 54,
+      label: '我的',
+      variant: 'gold',
+    })
+    this.drawButton({
+      id: 'help',
+      x: 34 + (smallW + smallGap) * 2,
+      y: buttonY + 76,
+      width: smallW,
       height: 54,
       label: '玩法',
       variant: 'ghost',
+    })
+  }
+
+  private drawProfile(): void {
+    const { width, height, safeTop, safeBottom } = this.layout
+    this.ctx.fillStyle = 'rgba(3, 9, 18, 0.9)'
+    this.ctx.fillRect(0, 0, width, height)
+
+    this.ctx.textAlign = 'left'
+    this.ctx.fillStyle = GAME_CONFIG.colors.textMain
+    this.ctx.font = '900 28px "Trebuchet MS", "Noto Sans SC", sans-serif'
+    this.ctx.fillText('我的车辆', 24, safeTop + 36)
+
+    this.ctx.textAlign = 'right'
+    this.ctx.fillStyle = GAME_CONFIG.colors.skill
+    this.ctx.font = '900 20px "Trebuchet MS", sans-serif'
+    this.ctx.fillText(`${Math.floor(this.profile.coinBalance)} 金币`, width - 24, safeTop + 34)
+
+    this.drawButton({
+      id: 'checkIn',
+      x: width - 118,
+      y: safeTop + 48,
+      width: 94,
+      height: 36,
+      label: this.profile.canCheckInToday ? '签到' : '已签到',
+      variant: this.profile.canCheckInToday ? 'success' : 'ghost',
+      disabled: !this.profile.canCheckInToday,
+    })
+
+    const vehicle = this.currentVehicleBrand()
+    const color = this.currentCarColor()
+    const previewX = 22
+    const previewY = safeTop + 94
+    const previewW = width - 44
+    const previewH = 126
+    this.ctx.fillStyle = 'rgba(9, 18, 31, 0.86)'
+    this.roundRect(previewX, previewY, previewW, previewH, 10)
+    this.ctx.fill()
+    this.ctx.strokeStyle = GAME_CONFIG.colors.panelBorder
+    this.ctx.stroke()
+
+    this.ctx.save()
+    this.ctx.translate(previewX + 58, previewY + 26)
+    this.drawCar(0, 0, 48, 78, color.hex, true, 0, vehicle.badgeText)
+    this.ctx.restore()
+
+    this.ctx.textAlign = 'left'
+    this.ctx.fillStyle = GAME_CONFIG.colors.textMain
+    this.ctx.font = '900 20px "Noto Sans SC", sans-serif'
+    this.ctx.fillText(vehicle.name, previewX + 126, previewY + 42)
+    this.ctx.fillStyle = GAME_CONFIG.colors.textSub
+    this.ctx.font = '700 13px "Noto Sans SC", sans-serif'
+    this.ctx.fillText(`层级 ${vehicle.tier}/10  ·  速度 +${Math.round((vehicle.speedMultiplier - 1) * 100)}%`, previewX + 126, previewY + 68)
+    this.ctx.fillText(`颜色：${color.name}  ·  连签 ${this.profile.checkInStreak} 天`, previewX + 126, previewY + 92)
+    if (this.profileLoading) {
+      this.ctx.fillStyle = GAME_CONFIG.colors.textSub
+      this.ctx.fillText('正在同步云端档案...', previewX + 126, previewY + 112)
+    }
+
+    this.drawColorPicker(safeTop + 238)
+    this.drawVehicleGarage(safeTop + 304)
+
+    this.drawButton({
+      id: 'back',
+      x: 28,
+      y: height - safeBottom - 72,
+      width: width - 56,
+      height: 48,
+      label: '返回',
+      variant: 'ghost',
+    })
+  }
+
+  private drawColorPicker(y: number): void {
+    const { width } = this.layout
+    this.ctx.textAlign = 'left'
+    this.ctx.fillStyle = GAME_CONFIG.colors.textSub
+    this.ctx.font = '800 13px "Noto Sans SC", sans-serif'
+    this.ctx.fillText('颜色选择', 24, y - 10)
+
+    const size = Math.min(30, (width - 48 - 9 * 7) / 10)
+    const gap = (width - 48 - size * GAME_CONFIG.carColors.length) / (GAME_CONFIG.carColors.length - 1)
+    GAME_CONFIG.carColors.forEach((color, index) => {
+      const x = 24 + index * (size + gap)
+      const selected = color.id === this.profile.selectedColorId
+      this.buttons.push({
+        id: 'color',
+        x,
+        y,
+        width: size,
+        height: size,
+        label: '',
+        payload: color.id,
+      })
+      this.ctx.fillStyle = color.hex
+      this.roundRect(x, y, size, size, size / 2)
+      this.ctx.fill()
+      this.ctx.strokeStyle = selected ? GAME_CONFIG.colors.skill : 'rgba(255, 255, 255, 0.22)'
+      this.ctx.lineWidth = selected ? 3 : 1.5
+      this.ctx.stroke()
+    })
+    this.ctx.lineWidth = 1
+  }
+
+  private drawVehicleGarage(y: number): void {
+    const { width, height, safeBottom } = this.layout
+    this.ctx.textAlign = 'left'
+    this.ctx.fillStyle = GAME_CONFIG.colors.textSub
+    this.ctx.font = '800 13px "Noto Sans SC", sans-serif'
+    this.ctx.fillText('品牌车库', 24, y - 10)
+
+    const gap = 8
+    const cardW = (width - 48 - gap) / 2
+    const availableH = Math.max(240, height - safeBottom - y - 90)
+    const cardH = Math.min(52, (availableH - gap * 4) / 5)
+
+    GAME_CONFIG.vehicleBrands.forEach((vehicle, index) => {
+      const col = index % 2
+      const row = Math.floor(index / 2)
+      const x = 24 + col * (cardW + gap)
+      const cardY = y + row * (cardH + gap)
+      const owned = this.profile.ownedVehicleIds.includes(vehicle.id)
+      const equipped = this.profile.equippedVehicleId === vehicle.id
+      const previous = GAME_CONFIG.vehicleBrands.find((item) => item.tier === vehicle.tier - 1)
+      const lockedByTier = previous ? !this.profile.ownedVehicleIds.includes(previous.id) : false
+
+      this.buttons.push({
+        id: 'vehicle',
+        x,
+        y: cardY,
+        width: cardW,
+        height: cardH,
+        label: '',
+        payload: vehicle.id,
+      })
+
+      this.ctx.fillStyle = equipped
+        ? 'rgba(255, 217, 94, 0.22)'
+        : owned
+          ? 'rgba(39, 245, 209, 0.13)'
+          : 'rgba(255, 255, 255, 0.07)'
+      this.roundRect(x, cardY, cardW, cardH, 8)
+      this.ctx.fill()
+      this.ctx.strokeStyle = equipped ? 'rgba(255, 217, 94, 0.72)' : GAME_CONFIG.colors.panelBorder
+      this.ctx.stroke()
+
+      this.ctx.fillStyle = GAME_CONFIG.colors.textMain
+      this.ctx.font = '900 14px "Noto Sans SC", sans-serif'
+      this.ctx.textAlign = 'left'
+      this.ctx.fillText(vehicle.name, x + 10, cardY + 20)
+
+      const status = equipped
+        ? '已装备'
+        : owned
+          ? '使用'
+          : lockedByTier
+            ? '需上一层'
+            : `${vehicle.unlockCost}金币`
+      this.ctx.fillStyle = equipped ? GAME_CONFIG.colors.skill : owned ? GAME_CONFIG.colors.success : GAME_CONFIG.colors.textSub
+      this.ctx.font = '700 11px "Noto Sans SC", sans-serif'
+      this.ctx.fillText(`+${Math.round((vehicle.speedMultiplier - 1) * 100)}% · ${status}`, x + 10, cardY + cardH - 12)
     })
   }
 
@@ -1209,7 +1732,7 @@ export class RaceCarGame {
       '长按加速超车，长按减速避让。',
       '阶段 1 结束解锁 3 次弹跳。',
       '阶段 2 结束弹跳重置为 5 次。',
-      '碰撞后有 3 次免费复活。',
+      '一共 3 条生命，撞车后可复活 2 次。',
     ])
     this.drawButton({
       id: 'back',
@@ -1247,7 +1770,8 @@ export class RaceCarGame {
 
   private drawRevivePanel(): void {
     this.drawOverlayPanel('碰撞了', [
-      `还剩 ${this.player.reviveCountLeft} 次免费复活`,
+      `碰撞 ${this.player.crashCount}/${GAME_CONFIG.totalLives} 次`,
+      `还可复活 ${this.player.reviveCountLeft} 次`,
       '复活后会回到最近安全位置。',
     ])
     const y = this.layout.height / 2 + 48
@@ -1297,14 +1821,24 @@ export class RaceCarGame {
     const title = finished ? '冲线成功' : result === 'timeout' ? '时间到' : '本局结束'
     const elapsedMs = result === 'timeout' ? GAME_CONFIG.maxRunMs : this.run.elapsedMs
 
+    const rewardLine = this.lastRunReward
+      ? this.lastRunReward.amount > 0
+        ? `本局金币 +${this.lastRunReward.amount}`
+        : this.lastRunReward.capped
+          ? '本局金币已达今日上限'
+          : '本局暂无金币奖励'
+      : '金币结算中...'
+
     this.drawOverlayPanel(title, [
       `用时 ${formatResultTime(elapsedMs)}`,
       `最高阶段 ${this.run.highestStageReached}/3`,
-      `复活使用 ${3 - this.player.reviveCountLeft} 次`,
+      `碰撞 ${this.player.crashCount}/${GAME_CONFIG.totalLives} 次`,
+      `复活使用 ${this.reviveUsedCount()}/${GAME_CONFIG.totalLives - 1} 次`,
+      rewardLine,
       this.bestScore?.finished ? `最佳 ${formatResultTime(this.bestScore.bestTimeMs)}` : '还没有通关成绩',
     ])
 
-    const y = this.layout.height / 2 + 72
+    const y = this.layout.height / 2 + 92
     this.drawButton({
       id: 'restart',
       x: 34,
@@ -1314,23 +1848,33 @@ export class RaceCarGame {
       label: '再来一局',
       variant: 'success',
     })
+    const smallW = (this.layout.width - 88) / 3
     this.drawButton({
       id: 'share',
       x: 34,
       y: y + 70,
-      width: (this.layout.width - 78) / 2,
+      width: smallW,
       height: 52,
       label: '分享',
       variant: 'orange',
     })
     this.drawButton({
       id: 'rank',
-      x: 44 + (this.layout.width - 78) / 2,
+      x: 44 + smallW,
       y: y + 70,
-      width: (this.layout.width - 78) / 2,
+      width: smallW,
       height: 52,
       label: '群排行',
       variant: 'ghost',
+    })
+    this.drawButton({
+      id: 'profile',
+      x: 54 + smallW * 2,
+      y: y + 70,
+      width: smallW,
+      height: 52,
+      label: '我的',
+      variant: 'gold',
     })
   }
 
@@ -1341,13 +1885,31 @@ export class RaceCarGame {
 
     if (sharedCanvas && this.rankOpened) {
       try {
-        this.ctx.drawImage(sharedCanvas as unknown as CanvasImageSource, 0, 0, this.layout.width, this.layout.height)
+        this.ctx.save()
+        try {
+          this.ctx.setTransform(1, 0, 0, 1, 0, 0)
+          this.ctx.drawImage(sharedCanvas as unknown as CanvasImageSource, 0, 0, this.canvas.width, this.canvas.height)
+        } finally {
+          this.ctx.restore()
+        }
       } catch {
         this.drawOverlayPanel('群排行榜', ['排行榜正在加载。'])
       }
     } else {
-      this.drawOverlayPanel('群排行榜', ['请从微信群分享卡片进入后查看群榜。'])
+      this.drawOverlayPanel('群排行榜', ['请从微信群分享卡片进入', '再查看群排行榜。'])
     }
+
+    this.drawButton({
+      id: 'claimGroupReward',
+      x: 28,
+      y: this.layout.height - this.layout.safeBottom - 144,
+      width: this.layout.width - 56,
+      height: 48,
+      label: this.lastGroupReward?.accepted
+        ? `已领取 +${this.lastGroupReward.amount}`
+        : '领取群榜奖励',
+      variant: 'gold',
+    })
 
     this.drawButton({
       id: 'closeRank',
@@ -1453,7 +2015,7 @@ export class RaceCarGame {
   }
 
   private drawButton(button: Button): void {
-    this.buttons.set(button.id, button)
+    this.buttons.push(button)
     const palette = this.buttonPalette(button)
     this.ctx.save()
     this.ctx.globalAlpha = button.disabled ? 0.42 : 1

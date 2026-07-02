@@ -1,5 +1,15 @@
-import { SCORE_STORAGE_KEY, USER_CLOUD_SCORE_KEY } from '../../core/config/gameConfig'
-import type { BestScore, GroupContext, ScorePayload } from '../../game/types'
+import { GAME_CONFIG, SCORE_STORAGE_KEY, USER_CLOUD_SCORE_KEY } from '../../core/config/gameConfig'
+import type {
+  BestScore,
+  CheckInResult,
+  EquipVehicleResult,
+  GroupContext,
+  GroupRewardResult,
+  PlayerProfile,
+  PurchaseVehicleResult,
+  ScorePayload,
+  SubmitScoreResult,
+} from '../../game/types'
 
 type CloudFunctionResult<T> = {
   result?: T
@@ -48,12 +58,43 @@ export class WechatAdapter {
     return result?.runId ?? null
   }
 
-  async submitScore(payload: ScorePayload): Promise<void> {
+  async submitScore(payload: ScorePayload): Promise<SubmitScoreResult | null> {
     this.writeUserCloudScore(payload)
-    await this.callCloudFunction('submitScore', {
+    return this.callCloudFunction<SubmitScoreResult>('submitScore', {
       ...payload,
       clientSubmittedAt: Date.now(),
     })
+  }
+
+  async getProfile(): Promise<PlayerProfile | null> {
+    const result = await this.callCloudFunction<PlayerProfile>('getProfile', {})
+    return result ? this.normalizeProfile(result) : null
+  }
+
+  async claimDailyCheckIn(): Promise<CheckInResult | null> {
+    return this.callCloudFunction<CheckInResult>('claimDailyCheckIn', {})
+  }
+
+  async purchaseVehicle(vehicleId: string): Promise<PurchaseVehicleResult | null> {
+    return this.callCloudFunction<PurchaseVehicleResult>('purchaseVehicle', { vehicleId })
+  }
+
+  async equipVehicle(vehicleId: string, colorId?: string): Promise<EquipVehicleResult | null> {
+    return this.callCloudFunction<EquipVehicleResult>('equipVehicle', { vehicleId, colorId })
+  }
+
+  async claimGroupRankReward(): Promise<GroupRewardResult | null> {
+    const groupIdHash = this.groupContext?.groupIdHash
+    if (!groupIdHash) {
+      return {
+        accepted: false,
+        amount: 0,
+        coinBalance: 0,
+        reason: 'missing_group',
+      }
+    }
+
+    return this.callCloudFunction<GroupRewardResult>('claimGroupRankReward', { groupIdHash })
   }
 
   async shareResult(payload: { title: string; imageUrl?: string; query?: string }): Promise<void> {
@@ -167,11 +208,14 @@ export class WechatAdapter {
   private writeUserCloudScore(payload: ScorePayload): void {
     if (!wx?.setUserCloudStorage) return
 
+    const rankScoreMs = payload.elapsedMs + payload.reviveUsed * GAME_CONFIG.economy.revivePenaltyMsForRank
     const value = JSON.stringify({
       bestTimeMs: payload.bestTimeMs,
       elapsedMs: payload.elapsedMs,
       stageReached: payload.stageReached,
       finished: payload.finished,
+      reviveUsed: payload.reviveUsed,
+      rankScoreMs,
       result: payload.result,
       updatedAt: Date.now(),
     })
@@ -196,6 +240,27 @@ export class WechatAdapter {
       return response.result ?? null
     } catch {
       return null
+    }
+  }
+
+  private normalizeProfile(profile: PlayerProfile): PlayerProfile {
+    const ownedVehicleIds = Array.isArray(profile.ownedVehicleIds) && profile.ownedVehicleIds.length > 0
+      ? profile.ownedVehicleIds
+      : [GAME_CONFIG.vehicleBrands[0].id]
+    const equippedVehicleId = GAME_CONFIG.vehicleBrands.some((vehicle) => vehicle.id === profile.equippedVehicleId)
+      ? profile.equippedVehicleId
+      : ownedVehicleIds[0]
+    const selectedColorId = GAME_CONFIG.carColors.some((color) => color.id === profile.selectedColorId)
+      ? profile.selectedColorId
+      : GAME_CONFIG.carColors[0].id
+
+    return {
+      coinBalance: Number(profile.coinBalance || 0),
+      ownedVehicleIds,
+      equippedVehicleId,
+      selectedColorId,
+      canCheckInToday: Boolean(profile.canCheckInToday),
+      checkInStreak: Number(profile.checkInStreak || 0),
     }
   }
 }

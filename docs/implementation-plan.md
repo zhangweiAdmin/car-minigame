@@ -43,7 +43,7 @@
 - 三阶段进度推进
 - 弹跳技能解锁与次数管理（3 次 -> 5 次）
 - 碰撞检测
-- 3 次免费复活
+- 3 条总生命，最多免费复活 2 次
 - 240 秒计时
 - 终局结算页
 - 本地最好成绩和局内状态保存
@@ -60,6 +60,18 @@
 
 - 激励视频复活
 - 皮肤商城
+- 我的页面、车辆品牌、金币兑换与群榜金币奖励。完整落地方案见 [vehicle-customization-economy-plan.md](/Users/zhangwei/workspace/codex/car-minigame/docs/vehicle-customization-economy-plan.md)。
+
+### 4.4 下一阶段扩展：我的页面与车辆经济
+
+确认进入下一阶段后，推荐增加：
+
+- “我的”页面：金币余额、每日签到、当前车辆预览、颜色选择、品牌车库。
+- 10层车辆品牌：五菱宏光、比亚迪、大众、领克、凯迪拉克、奥迪、宝马、奔驰、保时捷、布加迪。
+- 车辆速度倍率：只影响巡航、加速初始速度和阶段最高加速速度，不影响减速下限。
+- 金币云端钱包：每日签到、比赛完成奖励、群榜排名奖励、车辆兑换扣款都通过云函数幂等处理。
+- 群榜奖励：按当日群榜有效参赛人数判断，小于等于5人只奖励第1名，大于5人奖励前3名；排名使用“用时 + 复活次数 * 10秒”。
+- 合规口径：真实车标需品牌授权；首版使用文字或抽象徽章，后续可替换为授权 Logo 资源。
 
 ## 5. 核心玩法拆解
 
@@ -117,12 +129,78 @@
 4. 若不安全，则换车道或延迟本次生成。
 5. 同车道车辆运行中若距离过近，后车主动减速，避免追尾。
 
+#### 5.4.1 阶段难度曲线
+
+难度递增通过阶段配置驱动，避免把参数散落在生成、速度和碰撞逻辑里。编码时建议增加 `stageDifficulty` 配置，并通过当前 `run.stageIndex` 读取当前阶段参数。
+
+```ts
+type StageDifficultyConfig = {
+  id: 1 | 2 | 3
+  name: string
+  maxBoostSpeed: number
+  enemySpeed: { min: number; max: number }
+  spawnMs: { min: number; max: number }
+  safeDistanceUnits: number
+  slowBlockerChance: number
+  fastCarChance: number
+  blendDistanceUnits: number
+}
+
+const stageDifficulty: StageDifficultyConfig[] = [
+  {
+    id: 1,
+    name: '普通驾驶',
+    maxBoostSpeed: 220,
+    enemySpeed: { min: 42, max: 96 },
+    spawnMs: { min: 650, max: 1050 },
+    safeDistanceUnits: 220,
+    slowBlockerChance: 0.12,
+    fastCarChance: 0.08,
+    blendDistanceUnits: 0,
+  },
+  {
+    id: 2,
+    name: '高速适应',
+    maxBoostSpeed: 280,
+    enemySpeed: { min: 62, max: 175 },
+    spawnMs: { min: 440, max: 740 },
+    safeDistanceUnits: 175,
+    slowBlockerChance: 0.22,
+    fastCarChance: 0.2,
+    blendDistanceUnits: 600,
+  },
+  {
+    id: 3,
+    name: '极速冲刺',
+    maxBoostSpeed: 360,
+    enemySpeed: { min: 90, max: 300 },
+    spawnMs: { min: 240, max: 420 },
+    safeDistanceUnits: 120,
+    slowBlockerChance: 0.38,
+    fastCarChance: 0.36,
+    blendDistanceUnits: 600,
+  },
+]
+```
+
+落地规则：
+
+1. `randomEnemySpeed()` 改为读取当前阶段 `enemySpeed`，并用 `slowBlockerChance` / `fastCarChance` 微调慢车和快车出现概率。
+2. `nextSpawnMs` 改为读取当前阶段 `spawnMs`，阶段越高刷车越频繁。
+3. `resolveTrafficSpacing()` 和生成安全检查改为读取当前阶段 `safeDistanceUnits`。
+4. `maxBoostSpeed` 按阶段读取，阶段二提升到280，阶段三提升到360。
+5. `spawnVehicle()` 不再保留固定空车道，7条车道都允许生成NPC；只保留同车道安全距离检查。
+6. 初始车流按7条车道生成，保证每条车道都有NPC车辆参与画面节奏。
+7. 阶段切换不立即重置已有车辆速度；新参数只影响后续刷车。阶段2、3可在前 `blendDistanceUnits` 内线性过渡到新参数，避免难度突变。
+
+这套方案不改变总里程、计时、排行榜成绩、生命和碰撞规则，只改变局内车流生成与调度。
+
 ### 5.5 碰撞与复活
 
 - 碰撞盒采用 AABB。
 - 玩家处于弹跳窗口时暂停车辆碰撞判定，确保视觉上能完整越过前车；落地后立即恢复碰撞。
 - 碰撞后暂停主循环，弹出复活弹窗。
-- 免费复活次数初始为 3。
+- 总生命数为 3，初始可免费复活 2 次。
 - 复活后推荐回退到最近安全进度点，而不是整段起点。
 
 推荐安全复活策略：
@@ -195,6 +273,8 @@ type PlayerState = {
   isJumping: boolean
   jumpCharges: number
   reviveCountLeft: number
+  reviveUsed: number
+  crashCount: number
   invincibleMs: number
 }
 ```
@@ -235,14 +315,14 @@ type WechatAdapter = {
 - 巡航速度：88 进度单位/秒
 - 加速速度：132 进度单位/秒
 - 长按加速会持续累积速度，最高 220 进度单位/秒
-- NPC 车辆速度：42-118 进度单位/秒，区间拉宽后车流速度层次更明显
+- 视觉速度倍率：1.55，仅增强路面和背景滚动速度，不影响里程、阶段和排行榜成绩
+- NPC 车辆速度、刷车节拍、安全距离以阶段难度配置为准
+- 阶段难度：阶段1 最高速度220 / NPC 42-96 / 650-1050ms / 安全距离220；阶段2 最高速度280 / NPC 62-175 / 440-740ms / 安全距离175；阶段3 最高速度360 / NPC 90-300 / 240-420ms / 安全距离120
 - 变道时间：150ms
 - 弹跳总时长：720ms
 - 弹跳视觉高度：104px
 - 弹跳越车辅助：仅前方 180 进度单位内有车时触发，落点越过前车 105 进度单位
-- 敌车基础速度范围：42 到 118 进度单位/秒，覆盖低于巡航到略高于巡航的速度层次
-- 刷车节拍：450ms 到 900ms 动态随机
-- 同车道最小安全距离：190 进度单位
+- 阶段难度实现前，当前全局 42-118 / 450-900ms / 安全距离190 可作为兼容回退值；实现后不再作为主配置
 - 碰撞盒：绘制车身与实际碰撞盒分离，玩家普通宽度 78%，变道宽度 64%，敌车宽度 82%，纵向判定约 86%-88%
 - 碰撞复活保护：1000ms
 
