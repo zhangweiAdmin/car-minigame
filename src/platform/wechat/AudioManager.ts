@@ -3,6 +3,10 @@ import { clamp } from '../../core/math'
 import type { SpeedMode } from '../../game/types'
 
 type TrackName = 'engine' | 'boost'
+const HORN_SRC = 'assets/audio/horn.wav'
+const CRASH_SRC = 'assets/audio/crash.wav'
+const EXPLOSION_SRC = 'assets/audio/explosion.wav'
+const POWERUP_SRC = 'assets/audio/powerup.wav'
 
 type DrivingAudioState = {
   isPlaying: boolean
@@ -14,6 +18,10 @@ type DrivingAudioState = {
 export class AudioManager {
   private readonly engine: WechatMinigame.InnerAudioContext | null
   private readonly boost: WechatMinigame.InnerAudioContext | null
+  private readonly horn: WechatMinigame.InnerAudioContext | null
+  private readonly crash: WechatMinigame.InnerAudioContext | null
+  private readonly explosion: WechatMinigame.InnerAudioContext | null
+  private readonly powerup: WechatMinigame.InnerAudioContext | null
   private unlocked = false
   private enginePlaying = false
   private boostPlaying = false
@@ -21,6 +29,10 @@ export class AudioManager {
   constructor() {
     this.engine = this.createLoop('assets/audio/engine_loop.wav', 0)
     this.boost = this.createLoop('assets/audio/boost_loop.wav', 0)
+    this.horn = this.createOneShot(HORN_SRC, 0.7)
+    this.crash = this.createOneShot(CRASH_SRC, 0.86)
+    this.explosion = this.createOneShot(EXPLOSION_SRC, 0.82)
+    this.powerup = this.createOneShot(POWERUP_SRC, 0.76)
   }
 
   unlock(): void {
@@ -42,20 +54,57 @@ export class AudioManager {
     )
     const isBoosting = state.speedMode === 'boost'
     const boostRatio = isBoosting ? speedRatio : 0
-    const engineVolume = isBoosting ? 0.46 + speedRatio * 0.2 : 0.4 + speedRatio * 0.26
-    const boostVolume = isBoosting ? 0.1 + boostRatio * 0.58 : 0
+    const engineVolume = isBoosting ? 0.42 + speedRatio * 0.20 : 0.36 + speedRatio * 0.24
+    const boostVolume = isBoosting ? 0.14 + boostRatio * 0.50 : 0
 
     this.setVolume(this.engine, engineVolume)
     this.ensurePlaying('engine')
-    this.setPlaybackRate(this.engine, 0.86 + speedRatio * 0.22)
+    this.setPlaybackRate(this.engine, 0.78 + speedRatio * 0.18)
 
     this.setVolume(this.boost, boostVolume)
     if (isBoosting) {
       this.ensurePlaying('boost')
-      this.setPlaybackRate(this.boost, 0.98 + boostRatio * 0.26)
+      this.setPlaybackRate(this.boost, 0.86 + boostRatio * 0.2)
     } else {
       this.pauseTrack('boost')
     }
+  }
+
+  playHorn(): void {
+    this.playOneShot(this.horn)
+  }
+
+  playCrash(): void {
+    this.playOneShot(this.crash)
+  }
+
+  playExplosion(): void {
+    this.playOneShot(this.explosion)
+  }
+
+  playPowerup(): void {
+    this.playOneShot(this.powerup)
+  }
+
+  private playOneShot(audio: WechatMinigame.InnerAudioContext | null): void {
+    if (!this.unlocked) return
+    if (!audio) return
+    try {
+      audio.stop()
+      audio.play()
+    } catch {
+      // ignore playback errors
+    }
+  }
+
+  private createOneShot(src: string, volume: number): WechatMinigame.InnerAudioContext | null {
+    if (typeof wx === 'undefined' || !wx.createInnerAudioContext) return null
+    const audio = wx.createInnerAudioContext()
+    audio.src = src
+    audio.loop = false
+    audio.volume = volume
+    audio.obeyMuteSwitch = true
+    return audio
   }
 
   pauseAll(): void {
@@ -71,6 +120,10 @@ export class AudioManager {
   destroy(): void {
     this.engine?.destroy?.()
     this.boost?.destroy?.()
+    this.horn?.destroy?.()
+    this.crash?.destroy?.()
+    this.explosion?.destroy?.()
+    this.powerup?.destroy?.()
   }
 
   private createLoop(src: string, volume: number): WechatMinigame.InnerAudioContext | null {

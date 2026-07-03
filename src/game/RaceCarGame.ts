@@ -56,6 +56,30 @@ type EffectiveStageDifficulty = Omit<
   maxBoostSpeed: number
 }
 
+type HelpSection = {
+  title: string
+  items: string[]
+}
+
+type HelpRow = {
+  kind: 'title' | 'item' | 'gap'
+  text: string
+  height: number
+  indent: number
+}
+
+type VisualEffect = {
+  x: number
+  worldY: number
+  radius: number
+  durationMs: number
+  remainingMs: number
+  color: string
+}
+
+const ROAD_OFFSET_WRAP_PX = 4096
+const MAX_VISUAL_EFFECTS = 28
+
 const INITIAL_LAYOUT: Layout = {
   width: 390,
   height: 844,
@@ -105,7 +129,7 @@ export class RaceCarGame {
   private stageBannerSubtitle = ''
   private stageBannerTimerMs = 0
   private pendingStageIndex: number | null = null
-  private pendingJumpCharges = 0
+  private pendingAbilityCharges = 0
   private pendingStageTitle = ''
   private pendingStageSubtitle = ''
   private flashMs = 0
@@ -114,6 +138,11 @@ export class RaceCarGame {
   private lastSnapshotMs = 0
   private rankOpened = false
   private rankReturnMode: SceneMode = 'menu'
+  private helpScrollY = 0
+  private helpScrollMax = 0
+  private helpScrollTouchId: number | null = null
+  private helpScrollLastY = 0
+  private visualEffects: VisualEffect[] = []
 
   constructor() {
     if (typeof wx === 'undefined' || !wx) {
@@ -141,18 +170,24 @@ export class RaceCarGame {
 
   private createInitialPlayer(): PlayerState {
     const speedMultiplier = this.vehicleSpeedMultiplier()
+    const brand = this.currentVehicleBrand()
     return {
       laneIndex: 3,
       x: this.laneCenterX(3),
       y: this.layout.playerY,
       speedMode: 'cruise',
       boostSpeed: GAME_CONFIG.speedUnitsPerSecond.boost * speedMultiplier,
-      isJumping: false,
-      jumpTimerMs: 0,
-      jumpInvincibleMs: 0,
-      jumpAdvanceRemaining: 0,
-      jumpCharges: 0,
-      jumpIgnoredVehicleId: null,
+      abilityType: brand.ability,
+      abilityCharges: brand.abilityCharges,
+      isAbilityActive: false,
+      abilityTimerMs: 0,
+      abilityInvincibleMs: 0,
+      abilityAdvanceRemaining: 0,
+      abilityIgnoredVehicleId: null,
+      ghostMs: 0,
+      wingMs: 0,
+      laserMs: 0,
+      laserLaneIndex: 3,
       reviveCountLeft: GAME_CONFIG.totalLives - 1,
       reviveUsed: 0,
       crashCount: 0,
@@ -231,14 +266,22 @@ export class RaceCarGame {
       }
     })
 
+    wx?.onTouchMove((event) => {
+      for (const touch of event.changedTouches) {
+        this.handleTouchMove(touch.clientX, touch.clientY, this.touchId(touch))
+      }
+    })
+
     wx?.onTouchEnd((event) => {
       for (const touch of event.changedTouches) {
+        this.endHelpScroll(this.touchId(touch))
         this.releaseHoldButton(this.touchId(touch))
       }
     })
 
     wx?.onTouchCancel((event) => {
       for (const touch of event.changedTouches) {
+        this.endHelpScroll(this.touchId(touch))
         this.releaseHoldButton(this.touchId(touch))
       }
     })
@@ -326,8 +369,9 @@ export class RaceCarGame {
     if (this.mode === 'playing') {
       this.updatePlaying(dtMs)
     } else if (this.mode === 'menu') {
-      this.roadOffset += dtMs * 0.06
+      this.addRoadOffset(dtMs * 0.06)
     }
+    this.updateVisualEffects(dtMs)
 
     this.syncAudio()
   }
@@ -335,11 +379,12 @@ export class RaceCarGame {
   private updatePlaying(dtMs: number): void {
     const dt = dtMs / 1000
     this.run.elapsedMs += dtMs
-    this.roadOffset += this.distanceToVisualPx(this.currentPlayerSpeed() * dt)
+    this.addRoadOffset(this.distanceToVisualPx(this.currentPlayerSpeed() * dt))
     this.player.invincibleMs = Math.max(0, this.player.invincibleMs - dtMs)
 
     this.updateBoost(dt)
-    this.updateJump(dtMs)
+    this.updateAbility(dtMs)
+    this.updateTimedEffects(dtMs)
     if (this.mode !== 'playing') return
     this.updateLaneChange(dtMs)
     this.updateProgress(dt)
@@ -365,7 +410,7 @@ export class RaceCarGame {
 
     this.run.totalDistance += distanceDelta
     this.run.stageDistance += distanceDelta
-    if (syncRoad) this.roadOffset += this.distanceToVisualPx(distanceDelta)
+    if (syncRoad) this.addRoadOffset(this.distanceToVisualPx(distanceDelta))
 
     while (this.run.stageIndex < GAME_CONFIG.stageDistances.length) {
       const target = GAME_CONFIG.stageDistances[this.run.stageIndex]
@@ -385,46 +430,106 @@ export class RaceCarGame {
   }
 
   private updateBoost(dt: number): void {
+    const cruiseSpeed = GAME_CONFIG.speedUnitsPerSecond.cruise * this.vehicleSpeedMultiplier()
+    const maxBoostSpeed = this.currentStageDifficulty().maxBoostSpeed * this.vehicleSpeedMultiplier()
     if (this.player.speedMode === 'boost') {
+      // Accelerate upward while throttle held
       this.player.boostSpeed = Math.min(
-        this.currentStageDifficulty().maxBoostSpeed * this.vehicleSpeedMultiplier(),
+        maxBoostSpeed,
         this.player.boostSpeed + GAME_CONFIG.boostAccelerationPerSecond * dt,
       )
       return
     }
-
-    this.player.boostSpeed = GAME_CONFIG.speedUnitsPerSecond.boost * this.vehicleSpeedMultiplier()
+    if (this.player.speedMode === 'slow') {
+      // Decelerate toward slow speed
+      const slowSpeed = this.currentStageDifficulty().enemySpeed.min
+      this.player.boostSpeed = Math.max(
+        slowSpeed,
+        this.player.boostSpeed - GAME_CONFIG.boostAccelerationPerSecond * 1.6 * dt,
+      )
+      return
+    }
+    // Cruise: gradually decelerate back to cruise speed (realistic coast-down)
+    if (this.player.boostSpeed > cruiseSpeed) {
+      const decelRate = GAME_CONFIG.boostAccelerationPerSecond * 0.8
+      this.player.boostSpeed = Math.max(cruiseSpeed, this.player.boostSpeed - decelRate * dt)
+    } else {
+      // Accelerate back to cruise from below (e.g. after brake)
+      const accelRate = GAME_CONFIG.boostAccelerationPerSecond * 0.6
+      this.player.boostSpeed = Math.min(cruiseSpeed, this.player.boostSpeed + accelRate * dt)
+    }
   }
 
-  private updateJump(dtMs: number): void {
-    if (!this.player.isJumping) return
+  private updateAbility(dtMs: number): void {
+    if (!this.player.isAbilityActive) return
 
-    const remainingMs = Math.max(1, this.player.jumpTimerMs)
+    const remainingMs = Math.max(1, this.player.abilityTimerMs)
     const consumedRatio = Math.min(1, dtMs / remainingMs)
-    this.player.jumpTimerMs -= dtMs
-    this.player.jumpInvincibleMs = Math.max(0, this.player.jumpInvincibleMs - dtMs)
+    this.player.abilityTimerMs -= dtMs
+    this.player.abilityInvincibleMs = Math.max(0, this.player.abilityInvincibleMs - dtMs)
 
-    if (this.player.jumpAdvanceRemaining > 0) {
+    if (this.player.abilityAdvanceRemaining > 0) {
       const frameAdvance = Math.min(
-        this.player.jumpAdvanceRemaining,
-        this.player.jumpAdvanceRemaining * consumedRatio,
+        this.player.abilityAdvanceRemaining,
+        this.player.abilityAdvanceRemaining * consumedRatio,
       )
-      this.player.jumpAdvanceRemaining -= frameAdvance
+      this.player.abilityAdvanceRemaining -= frameAdvance
       this.advanceRunDistance(frameAdvance, true)
       if (this.mode !== 'playing') return
     }
 
-    if (this.player.jumpTimerMs <= 0) {
-      this.endJump()
+    if (this.player.abilityTimerMs <= 0) {
+      this.endAbility()
     }
   }
 
-  private endJump(): void {
-    this.player.isJumping = false
-    this.player.jumpTimerMs = 0
-    this.player.jumpInvincibleMs = 0
-    this.player.jumpAdvanceRemaining = 0
-    this.player.jumpIgnoredVehicleId = null
+  private endAbility(): void {
+    this.player.isAbilityActive = false
+    this.player.abilityTimerMs = 0
+    this.player.abilityInvincibleMs = 0
+    this.player.abilityAdvanceRemaining = 0
+    this.player.abilityIgnoredVehicleId = null
+  }
+
+  private updateTimedEffects(dtMs: number): void {
+    if (this.player.ghostMs > 0) {
+      this.player.ghostMs = Math.max(0, this.player.ghostMs - dtMs)
+      if (this.player.ghostMs <= 0) this.showNotice('隐身结束')
+    }
+    if (this.player.wingMs > 0) {
+      this.player.wingMs = Math.max(0, this.player.wingMs - dtMs)
+      if (this.player.wingMs <= 0) this.showNotice('飞行结束')
+    }
+    if (this.player.laserMs > 0) {
+      this.player.laserMs = Math.max(0, this.player.laserMs - dtMs)
+      const destroyRange = this.visibleWorldRange()
+      let hitCount = 0
+      this.vehicles = this.vehicles.filter((v) => {
+        if (v.laneIndex === this.player.laserLaneIndex && v.worldY > this.run.totalDistance && v.worldY < destroyRange.max) {
+          hitCount += 1
+          this.spawnVehicleBurst(v, GAME_CONFIG.colors.blue)
+          return false
+        }
+        return true
+      })
+      if (hitCount > 0) this.audio.playExplosion()
+      if (this.player.laserMs <= 0) this.showNotice('激光结束')
+    }
+  }
+
+  private updateVisualEffects(dtMs: number): void {
+    for (const effect of this.visualEffects) {
+      effect.remainingMs -= dtMs
+    }
+    this.visualEffects = this.visualEffects.filter((effect) => effect.remainingMs > 0)
+  }
+
+  private visibleWorldRange(): { min: number; max: number } {
+    const screenWorldUnits = this.layout.height / GAME_CONFIG.worldToPx
+    return {
+      min: this.run.totalDistance,
+      max: this.run.totalDistance + screenWorldUnits * 1.2,
+    }
   }
 
   private updateLaneChange(dtMs: number): void {
@@ -444,6 +549,15 @@ export class RaceCarGame {
 
     for (const vehicle of this.vehicles) {
       vehicle.worldY += vehicle.speed * dt
+      // Smooth lane-change interpolation for horn-pushed vehicles
+      if (vehicle.laneChangeMs > 0) {
+        vehicle.laneChangeMs = Math.max(0, vehicle.laneChangeMs - dtMs)
+        const targetX = this.laneCenterX(vehicle.laneIndex)
+        const amount = vehicle.laneChangeMs > 0 ? 0.32 : 0.45
+        vehicle.x = Math.abs(vehicle.x - targetX) < 0.5
+          ? targetX
+          : lerp(vehicle.x, targetX, amount)
+      }
     }
 
     this.resolveTrafficSpacing()
@@ -456,6 +570,8 @@ export class RaceCarGame {
 
   private resolveTrafficSpacing(): void {
     const difficulty = this.currentStageDifficulty()
+    const safeDistance = this.trafficSafeDistanceUnits(difficulty)
+    const minPhysicalGap = this.minimumNpcGapUnits()
     for (let lane = 0; lane < GAME_CONFIG.lanes; lane += 1) {
       const laneCars = this.vehicles
         .filter((vehicle) => vehicle.laneIndex === lane)
@@ -464,9 +580,18 @@ export class RaceCarGame {
       for (let index = 1; index < laneCars.length; index += 1) {
         const back = laneCars[index - 1]
         const front = laneCars[index]
-        const distance = front.worldY - back.worldY
-        if (distance < difficulty.safeDistanceUnits && back.speed > front.speed) {
-          back.speed = Math.max(difficulty.enemySpeed.min, front.speed - 3)
+        let distance = front.worldY - back.worldY
+
+        if (distance < minPhysicalGap) {
+          front.worldY = back.worldY + minPhysicalGap
+          distance = minPhysicalGap
+        }
+
+        if (distance < safeDistance) {
+          back.speed = Math.min(back.speed, Math.max(difficulty.enemySpeed.min, front.speed - 3))
+          if (back.speed >= front.speed && front.speed < difficulty.enemySpeed.max) {
+            front.speed = Math.min(difficulty.enemySpeed.max, back.speed + 3)
+          }
         }
       }
     }
@@ -493,17 +618,13 @@ export class RaceCarGame {
 
   private spawnVehicle(): void {
     const difficulty = this.currentStageDifficulty()
+    const safeDistance = this.trafficSafeDistanceUnits(difficulty)
     const spawnScreenY = randomBetween(-170, -70)
     const spawnWorldY = this.worldYFromScreenY(spawnScreenY)
     const lanes = Array.from({ length: GAME_CONFIG.lanes }, (_, index) => index).sort(() => Math.random() - 0.5)
 
     for (const laneIndex of lanes) {
-      const safe = this.vehicles.every((vehicle) => {
-        if (vehicle.laneIndex !== laneIndex) return true
-        return Math.abs(vehicle.worldY - spawnWorldY) > difficulty.safeDistanceUnits
-      })
-
-      if (!safe) continue
+      if (!this.isLaneClear(laneIndex, spawnWorldY, safeDistance)) continue
 
       this.vehicles.push({
         id: this.nextVehicleId,
@@ -513,6 +634,8 @@ export class RaceCarGame {
         color: GAME_CONFIG.colors.enemy[this.nextVehicleId % GAME_CONFIG.colors.enemy.length],
         width: this.layout.laneWidth * GAME_CONFIG.enemyCar.widthRatio,
         height: GAME_CONFIG.enemyCar.height,
+        x: this.laneCenterX(laneIndex),
+        laneChangeMs: 0,
       })
       this.nextVehicleId += 1
       return
@@ -539,6 +662,8 @@ export class RaceCarGame {
         color: GAME_CONFIG.colors.enemy[this.nextVehicleId % GAME_CONFIG.colors.enemy.length],
         width: this.layout.laneWidth * GAME_CONFIG.enemyCar.widthRatio,
         height: GAME_CONFIG.enemyCar.height,
+        x: this.laneCenterX(laneIndex),
+        laneChangeMs: 0,
       })
       this.nextVehicleId += 1
     }
@@ -546,11 +671,13 @@ export class RaceCarGame {
 
   private checkCollision(): void {
     if (this.player.invincibleMs > 0) return
-    if (this.player.jumpInvincibleMs > 0) return
+    if (this.player.abilityInvincibleMs > 0) return
+    if (this.player.ghostMs > 0) return
+    if (this.player.wingMs > 0) return
 
     const playerRect = this.playerCollisionRect()
     for (const vehicle of this.vehicles) {
-      if (vehicle.id === this.player.jumpIgnoredVehicleId && this.player.jumpInvincibleMs > 0) {
+      if (vehicle.id === this.player.abilityIgnoredVehicleId && this.player.abilityInvincibleMs > 0) {
         continue
       }
 
@@ -564,6 +691,7 @@ export class RaceCarGame {
   private handleCrash(): void {
     this.flashMs = 150
     this.shakeMs = 220
+    this.audio.playCrash()
     this.releaseHoldButton()
     this.player.crashCount += 1
 
@@ -578,12 +706,15 @@ export class RaceCarGame {
 
   private prepareStageComplete(nextStageIndex: number): void {
     this.releaseHoldButton()
-    this.endJump()
+    this.endAbility()
     this.mode = 'stageComplete'
     this.pendingStageIndex = nextStageIndex
-    this.pendingJumpCharges = nextStageIndex === 1 ? 3 : 5
+    this.pendingAbilityCharges = nextStageIndex === 1 ? 3 : 5
     this.pendingStageTitle = `阶段 ${nextStageIndex} 完成`
-    this.pendingStageSubtitle = nextStageIndex === 1 ? '弹跳功能解锁 x3' : '弹跳次数重置 x5'
+    const brand = this.currentVehicleBrand()
+    this.pendingStageSubtitle = nextStageIndex === 1
+      ? `${brand.abilityIcon} ${brand.abilityName} x${this.pendingAbilityCharges}`
+      : `${brand.abilityIcon} ${brand.abilityName} 重置 x${this.pendingAbilityCharges}`
   }
 
   private continueStage(): void {
@@ -591,11 +722,11 @@ export class RaceCarGame {
 
     this.run.stageIndex = this.pendingStageIndex
     this.run.highestStageReached = Math.max(this.run.highestStageReached, this.run.stageIndex + 1)
-    this.player.jumpCharges = this.pendingJumpCharges
+    this.player.abilityCharges = this.pendingAbilityCharges
     this.player.invincibleMs = Math.max(this.player.invincibleMs, 1400)
     this.showStageBanner(this.pendingStageTitle, this.pendingStageSubtitle)
     this.pendingStageIndex = null
-    this.pendingJumpCharges = 0
+    this.pendingAbilityCharges = 0
     this.pendingStageTitle = ''
     this.pendingStageSubtitle = ''
     this.mode = 'playing'
@@ -622,7 +753,7 @@ export class RaceCarGame {
 
     this.player.invincibleMs = GAME_CONFIG.reviveInvincibleMs
     this.player.speedMode = 'cruise'
-    this.endJump()
+    this.endAbility()
     this.clearDangerAroundPlayer()
     this.mode = 'playing'
     this.showNotice(`复活成功，还可复活 ${this.player.reviveCountLeft} 次`)
@@ -636,7 +767,7 @@ export class RaceCarGame {
     if (this.run.isGameOver) return
 
     this.releaseHoldButton()
-    this.endJump()
+    this.endAbility()
     this.run.isGameOver = true
     this.run.result = result
     this.mode = 'result'
@@ -733,9 +864,8 @@ export class RaceCarGame {
   }
 
   private currentPlayerSpeed(): number {
-    if (this.player.speedMode === 'boost') return this.player.boostSpeed
     if (this.player.speedMode === 'slow') return this.currentStageDifficulty().enemySpeed.min
-    return GAME_CONFIG.speedUnitsPerSecond[this.player.speedMode] * this.vehicleSpeedMultiplier()
+    return this.player.boostSpeed
   }
 
   private syncAudio(): void {
@@ -806,8 +936,37 @@ export class RaceCarGame {
     return randomBetween(min + span * 0.25, min + span * 0.78)
   }
 
+  private npcCarLengthUnits(): number {
+    return GAME_CONFIG.enemyCar.height / GAME_CONFIG.worldToPx
+  }
+
+  private hornRangeUnits(): number {
+    return this.npcCarLengthUnits() * 3
+  }
+
+  private minimumNpcGapUnits(): number {
+    return this.npcCarLengthUnits() * 1.12
+  }
+
+  private trafficSafeDistanceUnits(difficulty = this.currentStageDifficulty()): number {
+    return Math.max(difficulty.safeDistanceUnits, this.minimumNpcGapUnits())
+  }
+
+  private hornLaneClearanceUnits(): number {
+    return Math.max(this.minimumNpcGapUnits(), this.npcCarLengthUnits() * 1.25)
+  }
+
   private distanceToVisualPx(distance: number): number {
     return distance * GAME_CONFIG.worldToPx * GAME_CONFIG.visualSpeedMultiplier
+  }
+
+  private addRoadOffset(deltaPx: number): void {
+    this.roadOffset = (this.roadOffset + deltaPx) % ROAD_OFFSET_WRAP_PX
+    if (this.roadOffset < 0) this.roadOffset += ROAD_OFFSET_WRAP_PX
+  }
+
+  private snapPx(value: number): number {
+    return Math.round(value * this.layout.dpr) / this.layout.dpr
   }
 
   private playerVisualRect(): Rect {
@@ -830,7 +989,7 @@ export class RaceCarGame {
 
   private vehicleVisualRect(vehicle: Vehicle): Rect {
     return {
-      x: this.laneCenterX(vehicle.laneIndex) - vehicle.width / 2,
+      x: vehicle.x - vehicle.width / 2,
       y: this.vehicleScreenY(vehicle) - vehicle.height / 2,
       width: vehicle.width,
       height: vehicle.height,
@@ -867,26 +1026,242 @@ export class RaceCarGame {
     this.player.laneChangeMs = GAME_CONFIG.laneChangeMs
   }
 
-  private jump(): void {
-    if (this.player.jumpCharges <= 0 || this.player.isJumping) return
+  private activateAbility(): void {
+    if (this.player.abilityCharges <= 0 || this.player.isAbilityActive) return
+    if (this.player.ghostMs > 0 || this.player.wingMs > 0 || this.player.laserMs > 0) return
 
-    const nearest = this.vehicles
-      .filter((vehicle) => vehicle.laneIndex === this.player.laneIndex && vehicle.worldY > this.run.totalDistance)
-      .sort((a, b) => a.worldY - b.worldY)[0]
+    const brand = this.currentVehicleBrand()
+    switch (brand.ability) {
+      case 'horn': return this.hornAbility()
+      case 'jump': return this.jumpAbility()
+      case 'hammer': return this.hammerAbility()
+      case 'gun': return this.gunAbility()
+      case 'cannon': return this.cannonAbility()
+      case 'bomb': return this.bombAbility()
+      case 'missile': return this.missileAbility()
+      case 'laser': return this.laserAbility()
+      case 'ghost': return this.ghostAbility()
+      case 'wing': return this.wingAbility()
+    }
+  }
 
-    this.player.jumpCharges -= 1
-    this.player.isJumping = true
-    this.player.jumpTimerMs = GAME_CONFIG.jumpDurationMs
-    this.player.jumpInvincibleMs = GAME_CONFIG.jumpInvincibleMs
-    this.player.jumpIgnoredVehicleId = nearest?.id ?? null
+  /** 鸣笛：让前方最近车辆变道让路（需要空间 + 足够接近） */
+  private hornAbility(): void {
+    const nearest = this.nearestVehicleInLane(this.player.laneIndex)
+    if (!nearest) {
+      this.showNotice('前方无车')
+      return
+    }
+
+    // 距离检查：只有接近到一定范围内前车才响应鸣笛
+    const distance = nearest.worldY - this.run.totalDistance
+    if (distance > this.hornRangeUnits()) {
+      this.showNotice('距离太远，鸣笛无效')
+      return
+    }
+
+    // 变道空间检查：左右任一侧有足够空间即可让路。
+    const leftLane = this.player.laneIndex - 1
+    const rightLane = this.player.laneIndex + 1
+    const candidateLanes = [leftLane, rightLane].filter(
+      (lane) => this.isLaneClearForHorn(lane, nearest.worldY, nearest.id),
+    )
+
+    if (candidateLanes.length === 0) {
+      this.showNotice('两侧均有车')
+      return
+    }
+
+    this.audio.playHorn()
+    this.player.abilityCharges -= 1
+    nearest.laneIndex = candidateLanes[Math.floor(Math.random() * candidateLanes.length)]
+    nearest.laneChangeMs = GAME_CONFIG.laneChangeMs
+    this.resolveTrafficSpacing()
+    this.showNotice('鸣笛让路！')
+  }
+
+  /** 弹跳：越过前方一辆车 */
+  private jumpAbility(): void {
+    const nearest = this.nearestVehicleInLane(this.player.laneIndex)
+    this.player.abilityCharges -= 1
+    this.audio.playPowerup()
+    this.player.isAbilityActive = true
+    this.player.abilityTimerMs = GAME_CONFIG.jumpDurationMs
+    this.player.abilityInvincibleMs = GAME_CONFIG.jumpInvincibleMs
+    this.player.abilityIgnoredVehicleId = nearest?.id ?? null
 
     if (nearest && nearest.worldY - this.run.totalDistance <= GAME_CONFIG.jumpAssistRangeUnits) {
       const targetDistance = nearest.worldY + GAME_CONFIG.jumpAdvanceUnits
-      this.player.jumpAdvanceRemaining = Math.max(0, targetDistance - this.run.totalDistance)
+      this.player.abilityAdvanceRemaining = Math.max(0, targetDistance - this.run.totalDistance)
       this.showNotice('弹跳越车！')
     } else {
-      this.player.jumpAdvanceRemaining = 0
+      this.player.abilityAdvanceRemaining = 0
       this.showNotice('弹跳！')
+    }
+  }
+
+  /** 铁锤：击飞当前车道前方一辆车 */
+  private hammerAbility(): void {
+    const nearest = this.nearestVehicleInLane(this.player.laneIndex)
+    if (!nearest) {
+      this.showNotice('前方无车')
+      return
+    }
+    this.player.abilityCharges -= 1
+    this.audio.playExplosion()
+    this.destroyVehicle(nearest)
+    this.showNotice('铁锤击飞！')
+  }
+
+  /** 机枪：击爆当前车道前方 2 辆车 */
+  private gunAbility(): void {
+    const targets = this.vehiclesInLane(this.player.laneIndex, 2)
+    if (targets.length === 0) {
+      this.showNotice('前方无车')
+      return
+    }
+    this.player.abilityCharges -= 1
+    this.audio.playExplosion()
+    targets.forEach((v) => this.destroyVehicle(v))
+    this.showNotice(`机枪扫毁 ${targets.length} 辆！`)
+  }
+
+  /** 大炮：击爆当前车道 + 随机一侧车道各 2 辆车 */
+  private cannonAbility(): void {
+    const sideLane = this.pickRandomSideLane()
+    const targets = [
+      ...this.vehiclesInLane(this.player.laneIndex, 2),
+      ...(sideLane >= 0 ? this.vehiclesInLane(sideLane, 2) : []),
+    ]
+    if (targets.length === 0) {
+      this.showNotice('前方无车')
+      return
+    }
+    this.player.abilityCharges -= 1
+    this.audio.playExplosion()
+    targets.forEach((v) => this.destroyVehicle(v))
+    this.showNotice(`大炮轰毁 ${targets.length} 辆！`)
+  }
+
+  /** 炸弹：圆形范围内所有车辆爆炸 */
+  private bombAbility(): void {
+    const radius = this.layout.roadWidth / GAME_CONFIG.worldToPx / 2
+    const cy = this.run.totalDistance + this.layout.playerY / GAME_CONFIG.worldToPx
+    const targets = this.vehicles.filter((v) => {
+      const dx = (v.laneIndex - this.player.laneIndex) * this.layout.laneWidth / GAME_CONFIG.worldToPx
+      const dy = v.worldY - cy
+      return Math.sqrt(dx * dx + dy * dy) <= radius
+    })
+    if (targets.length === 0) {
+      this.showNotice('范围内无车')
+      return
+    }
+    this.player.abilityCharges -= 1
+    this.audio.playExplosion()
+    targets.forEach((v) => this.destroyVehicle(v))
+    this.showNotice(`炸弹炸毁 ${targets.length} 辆！`)
+  }
+
+  /** 导弹：击爆当前车道可视区所有车辆 */
+  private missileAbility(): void {
+    const range = this.visibleWorldRange()
+    const targets = this.vehicles.filter(
+      (v) => v.laneIndex === this.player.laneIndex && v.worldY > this.run.totalDistance && v.worldY < range.max,
+    )
+    if (targets.length === 0) {
+      this.showNotice('前方无车')
+      return
+    }
+    this.player.abilityCharges -= 1
+    this.audio.playExplosion()
+    targets.forEach((v) => this.destroyVehicle(v))
+    this.showNotice(`导弹清除 ${targets.length} 辆！`)
+  }
+
+  /** 激光：当前车道持续 3s，车辆进入即毁 */
+  private laserAbility(): void {
+    this.player.abilityCharges -= 1
+    this.audio.playPowerup()
+    this.player.laserMs = this.currentVehicleBrand().abilityDurationMs ?? 3000
+    this.player.laserLaneIndex = this.player.laneIndex
+    this.showNotice('激光启动！')
+  }
+
+  /** 隐身：4s 无碰撞 */
+  private ghostAbility(): void {
+    this.player.abilityCharges -= 1
+    this.audio.playPowerup()
+    this.player.ghostMs = this.currentVehicleBrand().abilityDurationMs ?? 4000
+    this.showNotice('隐身启动！')
+  }
+
+  /** 翅膀：5s 飞行无视车辆 */
+  private wingAbility(): void {
+    this.player.abilityCharges -= 1
+    this.audio.playPowerup()
+    this.player.wingMs = this.currentVehicleBrand().abilityDurationMs ?? 5000
+    this.showNotice('飞行启动！')
+  }
+
+  // ---- helpers ----
+
+  private nearestVehicleInLane(lane: number): Vehicle | undefined {
+    return this.vehicles
+      .filter((v) => v.laneIndex === lane && v.worldY > this.run.totalDistance)
+      .sort((a, b) => a.worldY - b.worldY)[0]
+  }
+
+  private vehiclesInLane(lane: number, count: number): Vehicle[] {
+    return this.vehicles
+      .filter((v) => v.laneIndex === lane && v.worldY > this.run.totalDistance)
+      .sort((a, b) => a.worldY - b.worldY)
+      .slice(0, count)
+  }
+
+  private isLaneClear(lane: number, worldY: number, minGap = this.trafficSafeDistanceUnits(), ignoreVehicleId?: number): boolean {
+    if (lane < 0 || lane >= GAME_CONFIG.lanes) return false
+    return !this.vehicles.some(
+      (v) => v.id !== ignoreVehicleId && v.laneIndex === lane && Math.abs(v.worldY - worldY) < minGap,
+    )
+  }
+
+  private isLaneClearForHorn(lane: number, worldY: number, ignoreVehicleId: number): boolean {
+    return this.isLaneClear(lane, worldY, this.hornLaneClearanceUnits(), ignoreVehicleId)
+  }
+
+  private nearestGapInLane(lane: number, worldY: number): number {
+    if (lane < 0 || lane >= GAME_CONFIG.lanes) return 0
+    const vehicles = this.vehicles.filter((v) => v.laneIndex === lane)
+    if (vehicles.length === 0) return 9999
+    return Math.min(...vehicles.map((v) => Math.abs(v.worldY - worldY)))
+  }
+
+  private pickRandomSideLane(): number {
+    const left = this.player.laneIndex - 1
+    const right = this.player.laneIndex + 1
+    if (left >= 0 && right < GAME_CONFIG.lanes) return Math.random() < 0.5 ? left : right
+    if (left >= 0) return left
+    if (right < GAME_CONFIG.lanes) return right
+    return -1
+  }
+
+  private destroyVehicle(vehicle: Vehicle): void {
+    this.spawnVehicleBurst(vehicle, GAME_CONFIG.colors.accent)
+    this.vehicles = this.vehicles.filter((v) => v.id !== vehicle.id)
+  }
+
+  private spawnVehicleBurst(vehicle: Vehicle, color: string): void {
+    this.visualEffects.push({
+      x: vehicle.x,
+      worldY: vehicle.worldY,
+      radius: Math.max(vehicle.width, vehicle.height) * 0.42,
+      durationMs: 420,
+      remainingMs: 420,
+      color,
+    })
+
+    if (this.visualEffects.length > MAX_VISUAL_EFFECTS) {
+      this.visualEffects.splice(0, this.visualEffects.length - MAX_VISUAL_EFFECTS)
     }
   }
 
@@ -1021,6 +1396,7 @@ export class RaceCarGame {
 
   private handleTouchStart(x: number, y: number, touchId: number): void {
     const button = this.hitButton(x, y)
+    if ((!button || button.disabled) && this.beginHelpScroll(x, y, touchId)) return
     if (!button || button.disabled) return
     this.audio.unlock()
 
@@ -1030,6 +1406,7 @@ export class RaceCarGame {
         void this.startRun()
         break
       case 'help':
+        this.helpScrollY = 0
         this.mode = 'help'
         break
       case 'profile':
@@ -1079,8 +1456,8 @@ export class RaceCarGame {
       case 'right':
         this.moveLane(1)
         break
-      case 'jump':
-        this.jump()
+      case 'ability':
+        this.activateAbility()
         break
       case 'slow':
         this.player.speedMode = 'slow'
@@ -1107,6 +1484,30 @@ export class RaceCarGame {
     }
 
     this.syncAudio()
+  }
+
+  private handleTouchMove(_x: number, y: number, touchId: number): void {
+    if (this.mode !== 'help') return
+    if (this.helpScrollTouchId !== touchId) return
+
+    const deltaY = y - this.helpScrollLastY
+    this.helpScrollLastY = y
+    this.helpScrollY = clamp(this.helpScrollY - deltaY, 0, this.helpScrollMax)
+  }
+
+  private beginHelpScroll(x: number, y: number, touchId: number): boolean {
+    if (this.mode !== 'help') return false
+    if (this.helpScrollMax <= 0) return false
+    const rect = this.helpContentRect()
+    if (x < rect.x || x > rect.x + rect.width || y < rect.y || y > rect.y + rect.height) return false
+    this.helpScrollTouchId = touchId
+    this.helpScrollLastY = y
+    return true
+  }
+
+  private endHelpScroll(touchId?: number): void {
+    if (touchId !== undefined && this.helpScrollTouchId !== null && touchId !== this.helpScrollTouchId) return
+    this.helpScrollTouchId = null
   }
 
   private releaseHoldButton(touchId?: number): void {
@@ -1150,7 +1551,9 @@ export class RaceCarGame {
     this.ctx.save()
     this.ctx.translate(shakeX, shakeY)
     this.drawRoad()
+    this.drawActiveAbilityEffects()
     this.drawVehicles()
+    this.drawVisualEffects()
     if (this.mode !== 'menu' && this.mode !== 'help' && this.mode !== 'profile') this.drawPlayer()
     this.ctx.restore()
 
@@ -1192,7 +1595,7 @@ export class RaceCarGame {
     this.ctx.save()
     this.ctx.globalAlpha = 0.28
     for (let i = 0; i < 14; i += 1) {
-      const x = ((i * 73 + this.roadOffset * 0.08) % (width + 120)) - 60
+      const x = this.snapPx(((i * 73 + this.roadOffset * 0.08) % (width + 120)) - 60)
       const y = (i * 97) % height
       this.ctx.fillStyle = i % 2 === 0 ? '#4ec5ff' : '#ff9f43'
       this.roundRect(x, y, 44, 8, 4)
@@ -1216,15 +1619,15 @@ export class RaceCarGame {
     const dashHeight = 38
     const gap = 34
     const cycle = dashHeight + gap
-    const offset = this.roadOffset % cycle
+    const offset = this.snapPx(this.roadOffset % cycle)
 
     this.ctx.save()
     this.ctx.globalAlpha = 0.72
     this.ctx.fillStyle = GAME_CONFIG.colors.laneLine
     for (let lane = 1; lane < GAME_CONFIG.lanes; lane += 1) {
-      const x = roadX + laneWidth * lane - 1
+      const x = this.snapPx(roadX + laneWidth * lane - 1)
       for (let y = -cycle; y < height + cycle; y += cycle) {
-        this.roundRect(x, y + offset, 2, dashHeight, 1)
+        this.roundRect(x, this.snapPx(y + offset), 2, dashHeight, 1)
         this.ctx.fill()
       }
     }
@@ -1239,13 +1642,72 @@ export class RaceCarGame {
     this.drawStageGoalLine()
   }
 
+  private drawActiveAbilityEffects(): void {
+    if (this.player.laserMs <= 0) return
+
+    const x = this.snapPx(this.laneCenterX(this.player.laserLaneIndex))
+    const { height, laneWidth } = this.layout
+    const pulse = 0.75 + Math.sin(this.run.elapsedMs * 0.035) * 0.25
+
+    this.ctx.save()
+    this.ctx.globalAlpha = 0.24 + pulse * 0.12
+    this.ctx.strokeStyle = GAME_CONFIG.colors.blue
+    this.ctx.lineWidth = laneWidth * 0.36
+    this.ctx.lineCap = 'round'
+    this.ctx.beginPath()
+    this.ctx.moveTo(x, -20)
+    this.ctx.lineTo(x, height + 20)
+    this.ctx.stroke()
+
+    this.ctx.globalAlpha = 0.74
+    this.ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)'
+    this.ctx.lineWidth = Math.max(3, laneWidth * 0.07)
+    this.ctx.beginPath()
+    this.ctx.moveTo(x, -20)
+    this.ctx.lineTo(x, height + 20)
+    this.ctx.stroke()
+    this.ctx.restore()
+  }
+
+  private drawVisualEffects(): void {
+    for (const effect of this.visualEffects) {
+      const progress = 1 - effect.remainingMs / effect.durationMs
+      const alpha = clamp(1 - progress, 0, 1)
+      const x = this.snapPx(effect.x)
+      const y = this.snapPx(this.player.y - (effect.worldY - this.run.totalDistance) * GAME_CONFIG.worldToPx)
+      const radius = effect.radius * (0.55 + progress * 1.15)
+
+      if (y < -80 || y > this.layout.height + 80) continue
+
+      this.ctx.save()
+      this.ctx.globalAlpha = alpha
+      this.ctx.strokeStyle = effect.color
+      this.ctx.lineWidth = Math.max(1, 4 * alpha)
+      this.ctx.beginPath()
+      this.ctx.arc(x, y, radius, 0, Math.PI * 2)
+      this.ctx.stroke()
+
+      this.ctx.fillStyle = 'rgba(255, 245, 190, 0.92)'
+      for (let index = 0; index < 6; index += 1) {
+        const angle = index * Math.PI / 3 + progress * 1.8
+        const sparkDistance = radius * (0.45 + progress * 0.85)
+        const sx = x + Math.cos(angle) * sparkDistance
+        const sy = y + Math.sin(angle) * sparkDistance
+        this.ctx.beginPath()
+        this.ctx.arc(sx, sy, Math.max(1.2, 3 * alpha), 0, Math.PI * 2)
+        this.ctx.fill()
+      }
+      this.ctx.restore()
+    }
+  }
+
   private drawStageGoalLine(): void {
     if (this.mode !== 'playing' && this.mode !== 'stageComplete') return
     if (this.run.stageIndex >= GAME_CONFIG.stageDistances.length) return
 
     const target = GAME_CONFIG.stageDistances[this.run.stageIndex]
     const distanceToGoal = target - this.run.stageDistance
-    const y = this.player.y - distanceToGoal * GAME_CONFIG.worldToPx
+    const y = this.snapPx(this.player.y - distanceToGoal * GAME_CONFIG.worldToPx)
 
     if (y < -120 || y > this.layout.height + 120) return
 
@@ -1270,22 +1732,40 @@ export class RaceCarGame {
     for (const vehicle of this.vehicles) {
       const rect = this.vehicleVisualRect(vehicle)
       if (rect.y > this.layout.height || rect.y + rect.height < -40) continue
-      this.drawCar(rect.x, rect.y, rect.width, rect.height, vehicle.color, false, 0)
+      this.drawNpcCar(this.snapPx(rect.x), this.snapPx(rect.y), rect.width, rect.height, vehicle.color)
     }
   }
 
   private drawPlayer(): void {
     const rect = this.playerVisualRect()
-    const jumpProgress = this.player.isJumping
-      ? 1 - this.player.jumpTimerMs / GAME_CONFIG.jumpDurationMs
+    const abilityProgress = this.player.isAbilityActive
+      ? 1 - this.player.abilityTimerMs / GAME_CONFIG.jumpDurationMs
       : 0
-    const jumpLift = Math.sin(clamp(jumpProgress, 0, 1) * Math.PI) * GAME_CONFIG.jumpLiftPx
-    const scale = this.player.isJumping ? 1 + Math.sin(jumpProgress * Math.PI) * 0.1 : 1
-    const alpha = this.player.invincibleMs > 0 && Math.floor(this.player.invincibleMs / 100) % 2 === 0 ? 0.58 : 1
+    const jumpLift = this.player.abilityType === 'jump' || this.player.abilityType === 'wing'
+      ? Math.sin(clamp(abilityProgress, 0, 1) * Math.PI) * GAME_CONFIG.jumpLiftPx
+      : this.player.wingMs > 0 ? GAME_CONFIG.jumpLiftPx * 0.8 : 0
+    const scale = this.player.isAbilityActive && (this.player.abilityType === 'jump' || this.player.abilityType === 'wing')
+      ? 1 + Math.sin(abilityProgress * Math.PI) * 0.1
+      : 1
+    let alpha = this.player.invincibleMs > 0 && Math.floor(this.player.invincibleMs / 100) % 2 === 0 ? 0.58 : 1
+    if (this.player.ghostMs > 0) alpha = 0.4
 
     this.ctx.save()
+    this.ctx.translate(
+      this.snapPx(rect.x + rect.width / 2),
+      this.snapPx(rect.y + rect.height / 2 - jumpLift),
+    )
+    if (this.player.ghostMs > 0 || this.player.wingMs > 0) {
+      this.ctx.save()
+      this.ctx.globalAlpha = 0.48
+      this.ctx.strokeStyle = this.player.ghostMs > 0 ? GAME_CONFIG.colors.skill : GAME_CONFIG.colors.blue
+      this.ctx.lineWidth = 3
+      this.ctx.beginPath()
+      this.ctx.ellipse(0, 0, rect.width * 0.86, rect.height * 0.62, 0, 0, Math.PI * 2)
+      this.ctx.stroke()
+      this.ctx.restore()
+    }
     this.ctx.globalAlpha = alpha
-    this.ctx.translate(rect.x + rect.width / 2, rect.y + rect.height / 2 - jumpLift)
     this.ctx.scale(scale, scale)
     this.drawCar(
       -rect.width / 2,
@@ -1300,6 +1780,158 @@ export class RaceCarGame {
     this.ctx.restore()
   }
 
+  /** NPC car: realistic top-down sedan with readable details at small size */
+  private drawNpcCar(
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    color: string,
+  ): void {
+    const ctx = this.ctx
+    ctx.save()
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.34)'
+    ctx.shadowBlur = 7
+    ctx.shadowOffsetY = 5
+
+    // Ground shadow.
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.24)'
+    ctx.beginPath()
+    ctx.ellipse(x + width / 2, y + height * 0.96, width * 0.50, height * 0.10, 0, 0, Math.PI * 2)
+    ctx.fill()
+
+    // Tires are drawn first so the body sits over them.
+    const tireW = Math.max(3, width * 0.18)
+    const tireH = Math.max(8, height * 0.18)
+    ctx.fillStyle = 'rgba(3, 7, 12, 0.92)'
+    this.roundRect(x - tireW * 0.42, y + height * 0.18, tireW, tireH, tireW * 0.32); ctx.fill()
+    this.roundRect(x + width - tireW * 0.58, y + height * 0.18, tireW, tireH, tireW * 0.32); ctx.fill()
+    this.roundRect(x - tireW * 0.42, y + height * 0.66, tireW, tireH, tireW * 0.32); ctx.fill()
+    this.roundRect(x + width - tireW * 0.58, y + height * 0.66, tireW, tireH, tireW * 0.32); ctx.fill()
+    ctx.fillStyle = 'rgba(36, 44, 54, 0.95)'
+    this.roundRect(x - tireW * 0.18, y + height * 0.22, tireW * 0.34, tireH * 0.54, 1); ctx.fill()
+    this.roundRect(x + width - tireW * 0.16, y + height * 0.22, tireW * 0.34, tireH * 0.54, 1); ctx.fill()
+    this.roundRect(x - tireW * 0.18, y + height * 0.70, tireW * 0.34, tireH * 0.54, 1); ctx.fill()
+    this.roundRect(x + width - tireW * 0.16, y + height * 0.70, tireW * 0.34, tireH * 0.54, 1); ctx.fill()
+
+    // Main body with a flatter nose and squared rear.
+    ctx.shadowBlur = 4
+    ctx.shadowOffsetY = 2
+    ctx.fillStyle = color
+    ctx.beginPath()
+    ctx.moveTo(x + width * 0.28, y + height * 0.02)
+    ctx.bezierCurveTo(
+      x + width * 0.39, y,
+      x + width * 0.61, y,
+      x + width * 0.72, y + height * 0.02,
+    )
+    ctx.bezierCurveTo(
+      x + width * 0.91, y + height * 0.06,
+      x + width * 0.96, y + height * 0.19,
+      x + width * 0.91, y + height * 0.34,
+    )
+    ctx.lineTo(x + width * 0.86, y + height * 0.78)
+    ctx.quadraticCurveTo(x + width * 0.83, y + height * 0.96, x + width * 0.66, y + height * 0.98)
+    ctx.lineTo(x + width * 0.34, y + height * 0.98)
+    ctx.quadraticCurveTo(x + width * 0.17, y + height * 0.96, x + width * 0.14, y + height * 0.78)
+    ctx.lineTo(x + width * 0.09, y + height * 0.34)
+    ctx.bezierCurveTo(
+      x + width * 0.04, y + height * 0.19,
+      x + width * 0.09, y + height * 0.06,
+      x + width * 0.28, y + height * 0.02,
+    )
+    ctx.closePath()
+    ctx.fill()
+
+    // Body contour and center highlight.
+    ctx.shadowBlur = 0
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.30)'
+    ctx.lineWidth = Math.max(1, width * 0.035)
+    ctx.stroke()
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.20)'
+    ctx.lineWidth = Math.max(0.8, width * 0.025)
+    ctx.beginPath()
+    ctx.moveTo(x + width * 0.50, y + height * 0.12)
+    ctx.lineTo(x + width * 0.50, y + height * 0.86)
+    ctx.stroke()
+
+    // Front bumper and grille.
+    ctx.fillStyle = 'rgba(12, 16, 22, 0.70)'
+    this.roundRect(x + width * 0.26, y + height * 0.045, width * 0.48, height * 0.04, 2); ctx.fill()
+    ctx.fillStyle = 'rgba(210, 220, 230, 0.55)'
+    this.roundRect(x + width * 0.34, y + height * 0.055, width * 0.32, height * 0.014, 1); ctx.fill()
+
+    // Hood panel.
+    ctx.strokeStyle = 'rgba(9, 18, 31, 0.26)'
+    ctx.lineWidth = Math.max(0.8, width * 0.025)
+    ctx.beginPath()
+    ctx.moveTo(x + width * 0.25, y + height * 0.16)
+    ctx.quadraticCurveTo(x + width * 0.50, y + height * 0.11, x + width * 0.75, y + height * 0.16)
+    ctx.stroke()
+
+    // Headlights.
+    ctx.fillStyle = 'rgba(255, 245, 205, 0.96)'
+    ctx.shadowColor = 'rgba(255, 243, 190, 0.58)'
+    ctx.shadowBlur = 4
+    this.roundRect(x + width * 0.14, y + height * 0.085, width * 0.24, height * 0.055, 2); ctx.fill()
+    this.roundRect(x + width * 0.62, y + height * 0.085, width * 0.24, height * 0.055, 2); ctx.fill()
+    ctx.shadowBlur = 0
+
+    // Glass cabin: windshield, side windows, roof and rear window.
+    ctx.fillStyle = 'rgba(8, 20, 36, 0.70)'
+    ctx.beginPath()
+    ctx.moveTo(x + width * 0.27, y + height * 0.28)
+    ctx.quadraticCurveTo(x + width * 0.50, y + height * 0.23, x + width * 0.73, y + height * 0.28)
+    ctx.lineTo(x + width * 0.66, y + height * 0.40)
+    ctx.quadraticCurveTo(x + width * 0.50, y + height * 0.43, x + width * 0.34, y + height * 0.40)
+    ctx.closePath()
+    ctx.fill()
+
+    ctx.fillStyle = 'rgba(11, 26, 43, 0.74)'
+    this.roundRect(x + width * 0.30, y + height * 0.41, width * 0.40, height * 0.18, Math.max(2, width * 0.08)); ctx.fill()
+    ctx.fillStyle = 'rgba(5, 15, 27, 0.56)'
+    this.roundRect(x + width * 0.16, y + height * 0.43, width * 0.12, height * 0.19, 2); ctx.fill()
+    this.roundRect(x + width * 0.72, y + height * 0.43, width * 0.12, height * 0.19, 2); ctx.fill()
+
+    ctx.fillStyle = 'rgba(8, 20, 36, 0.58)'
+    ctx.beginPath()
+    ctx.moveTo(x + width * 0.33, y + height * 0.62)
+    ctx.lineTo(x + width * 0.67, y + height * 0.62)
+    ctx.quadraticCurveTo(x + width * 0.65, y + height * 0.71, x + width * 0.50, y + height * 0.74)
+    ctx.quadraticCurveTo(x + width * 0.35, y + height * 0.71, x + width * 0.33, y + height * 0.62)
+    ctx.closePath()
+    ctx.fill()
+
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.22)'
+    ctx.beginPath()
+    ctx.moveTo(x + width * 0.36, y + height * 0.30)
+    ctx.lineTo(x + width * 0.48, y + height * 0.29)
+    ctx.lineTo(x + width * 0.43, y + height * 0.38)
+    ctx.lineTo(x + width * 0.33, y + height * 0.39)
+    ctx.closePath()
+    ctx.fill()
+
+    // Mirrors.
+    ctx.fillStyle = 'rgba(9, 18, 31, 0.72)'
+    this.roundRect(x - width * 0.04, y + height * 0.32, width * 0.12, height * 0.055, 2); ctx.fill()
+    this.roundRect(x + width * 0.92, y + height * 0.32, width * 0.12, height * 0.055, 2); ctx.fill()
+
+    // Rear bumper and tail lights.
+    ctx.fillStyle = 'rgba(10, 14, 20, 0.58)'
+    this.roundRect(x + width * 0.24, y + height * 0.935, width * 0.52, height * 0.035, 2); ctx.fill()
+    ctx.fillStyle = 'rgba(228, 32, 32, 0.96)'
+    ctx.shadowColor = 'rgba(228, 32, 32, 0.68)'
+    ctx.shadowBlur = 4
+    this.roundRect(x + width * 0.11, y + height * 0.875, width * 0.24, height * 0.075, 2); ctx.fill()
+    this.roundRect(x + width * 0.65, y + height * 0.875, width * 0.24, height * 0.075, 2); ctx.fill()
+    ctx.shadowBlur = 0
+    ctx.fillStyle = 'rgba(255, 120, 86, 0.74)'
+    this.roundRect(x + width * 0.14, y + height * 0.89, width * 0.18, height * 0.028, 1); ctx.fill()
+    this.roundRect(x + width * 0.68, y + height * 0.89, width * 0.18, height * 0.028, 1); ctx.fill()
+
+    ctx.restore()
+  }
+
   private drawCar(
     x: number,
     y: number,
@@ -1310,46 +1942,146 @@ export class RaceCarGame {
     lift: number,
     badgeText = '',
   ): void {
-    this.ctx.save()
-    this.ctx.shadowColor = isPlayer ? 'rgba(39, 245, 209, 0.48)' : 'rgba(0, 0, 0, 0.36)'
-    this.ctx.shadowBlur = isPlayer ? 18 : 8
-    this.ctx.shadowOffsetY = isPlayer ? 10 + lift * 0.18 : 8
+    const ctx = this.ctx
+    ctx.save()
+    ctx.shadowColor = isPlayer ? 'rgba(39, 245, 209, 0.48)' : 'rgba(0, 0, 0, 0.36)'
+    ctx.shadowBlur = isPlayer ? 18 : 8
+    ctx.shadowOffsetY = isPlayer ? 10 + lift * 0.18 : 8
 
-    this.ctx.fillStyle = 'rgba(0, 0, 0, 0.32)'
-    this.roundRect(x + width * 0.12, y + height - 8, width * 0.76, 16, 8)
-    this.ctx.fill()
+    // --- Ground shadow ---
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.28)'
+    ctx.beginPath()
+    ctx.ellipse(x + width / 2, y + height + 2, width * 0.44, 9, 0, 0, Math.PI * 2)
+    ctx.fill()
 
-    this.ctx.shadowBlur = isPlayer ? 12 : 4
-    this.ctx.shadowOffsetY = 2
-    this.ctx.fillStyle = color
-    this.roundRect(x, y, width, height, Math.max(8, width * 0.18))
-    this.ctx.fill()
+    // --- Wheel arches (dark cutouts on both sides) ---
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.30)'
+    const archW = width * 0.16
+    const archH = height * 0.12
+    ctx.beginPath(); ctx.ellipse(x - archW * 0.3, y + height * 0.28, archW, archH, 0, 0, Math.PI * 2); ctx.fill()
+    ctx.beginPath(); ctx.ellipse(x + width + archW * 0.3, y + height * 0.28, archW, archH, 0, 0, Math.PI * 2); ctx.fill()
+    ctx.beginPath(); ctx.ellipse(x - archW * 0.3, y + height * 0.72, archW, archH, 0, 0, Math.PI * 2); ctx.fill()
+    ctx.beginPath(); ctx.ellipse(x + width + archW * 0.3, y + height * 0.72, archW, archH, 0, 0, Math.PI * 2); ctx.fill()
 
-    this.ctx.shadowBlur = 0
-    this.ctx.fillStyle = isPlayer ? 'rgba(6, 17, 31, 0.7)' : 'rgba(6, 17, 31, 0.5)'
-    this.roundRect(x + width * 0.18, y + height * 0.18, width * 0.64, height * 0.28, 7)
-    this.ctx.fill()
-    this.ctx.fillStyle = 'rgba(255, 255, 255, 0.42)'
-    this.roundRect(x + width * 0.25, y + height * 0.24, width * 0.18, height * 0.08, 4)
-    this.ctx.fill()
+    // --- Main body: pointed front, tapered rear ---
+    ctx.shadowBlur = isPlayer ? 12 : 4
+    ctx.shadowOffsetY = 2
+    ctx.fillStyle = color
+    ctx.beginPath()
+    // Front tip (nose)
+    ctx.moveTo(x + width * 0.5, y)
+    // Right front curve
+    ctx.bezierCurveTo(
+      x + width * 0.82, y + height * 0.02,
+      x + width * 0.95, y + height * 0.18,
+      x + width * 0.92, y + height * 0.34,
+    )
+    // Right side straight-ish
+    ctx.lineTo(x + width * 0.82, y + height * 0.70)
+    // Rear-right corner
+    ctx.quadraticCurveTo(x + width * 0.80, y + height * 0.94, x + width * 0.68, y + height * 0.96)
+    // Rear edge
+    ctx.lineTo(x + width * 0.32, y + height * 0.96)
+    // Rear-left corner
+    ctx.quadraticCurveTo(x + width * 0.20, y + height * 0.94, x + width * 0.18, y + height * 0.70)
+    // Left side straight-ish
+    ctx.lineTo(x + width * 0.08, y + height * 0.34)
+    // Left front curve back to nose
+    ctx.bezierCurveTo(
+      x + width * 0.05, y + height * 0.18,
+      x + width * 0.18, y + height * 0.02,
+      x + width * 0.5, y,
+    )
+    ctx.closePath()
+    ctx.fill()
 
-    this.ctx.fillStyle = 'rgba(255, 255, 255, 0.72)'
-    this.roundRect(x + width * 0.14, y + 5, width * 0.22, 5, 3)
-    this.roundRect(x + width * 0.64, y + 5, width * 0.22, 5, 3)
-    this.ctx.fill()
+    // --- Body edge highlight / contour line ---
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)'
+    ctx.lineWidth = Math.max(1, width * 0.03)
+    ctx.stroke()
 
+    // --- Center accent racing stripe ---
+    ctx.shadowBlur = 0
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.22)'
+    ctx.beginPath()
+    ctx.moveTo(x + width * 0.45, y + height * 0.30)
+    ctx.lineTo(x + width * 0.55, y + height * 0.30)
+    ctx.lineTo(x + width * 0.54, y + height * 0.80)
+    ctx.lineTo(x + width * 0.46, y + height * 0.80)
+    ctx.closePath()
+    ctx.fill()
+
+    // --- Windshield / front window ---
+    ctx.fillStyle = isPlayer ? 'rgba(8, 20, 36, 0.78)' : 'rgba(8, 20, 36, 0.58)'
+    ctx.beginPath()
+    ctx.moveTo(x + width * 0.26, y + height * 0.28)
+    ctx.quadraticCurveTo(x + width * 0.5, y + height * 0.24, x + width * 0.74, y + height * 0.28)
+    ctx.lineTo(x + width * 0.70, y + height * 0.40)
+    ctx.quadraticCurveTo(x + width * 0.5, y + height * 0.43, x + width * 0.30, y + height * 0.40)
+    ctx.closePath()
+    ctx.fill()
+    // Windshield reflection glint
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.32)'
+    ctx.beginPath()
+    ctx.moveTo(x + width * 0.34, y + height * 0.30)
+    ctx.lineTo(x + width * 0.44, y + height * 0.30)
+    ctx.lineTo(x + width * 0.42, y + height * 0.38)
+    ctx.lineTo(x + width * 0.32, y + height * 0.38)
+    ctx.closePath()
+    ctx.fill()
+
+    // --- Rear window ---
+    ctx.fillStyle = isPlayer ? 'rgba(8, 20, 36, 0.65)' : 'rgba(8, 20, 36, 0.45)'
+    ctx.beginPath()
+    ctx.moveTo(x + width * 0.30, y + height * 0.58)
+    ctx.lineTo(x + width * 0.70, y + height * 0.58)
+    ctx.quadraticCurveTo(x + width * 0.68, y + height * 0.67, x + width * 0.5, y + height * 0.69)
+    ctx.quadraticCurveTo(x + width * 0.32, y + height * 0.67, x + width * 0.30, y + height * 0.58)
+    ctx.closePath()
+    ctx.fill()
+
+    // --- Side rearview mirrors ---
+    ctx.fillStyle = color
+    this.roundRect(x - width * 0.04, y + height * 0.31, width * 0.08, height * 0.06, 2); ctx.fill()
+    this.roundRect(x + width * 0.96, y + height * 0.31, width * 0.08, height * 0.06, 2); ctx.fill()
+    // Mirror shine
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.35)'
+    this.roundRect(x - width * 0.03, y + height * 0.32, width * 0.06, height * 0.03, 1); ctx.fill()
+    this.roundRect(x + width * 0.97, y + height * 0.32, width * 0.04, height * 0.03, 1); ctx.fill()
+
+    // --- Headlights (front) ---
+    ctx.fillStyle = 'rgba(255, 252, 225, 0.95)'
+    ctx.shadowColor = 'rgba(255, 250, 200, 0.6)'
+    ctx.shadowBlur = 4
+    ctx.beginPath(); ctx.ellipse(x + width * 0.22, y + height * 0.08, width * 0.10, height * 0.045, 0, 0, Math.PI * 2); ctx.fill()
+    ctx.beginPath(); ctx.ellipse(x + width * 0.78, y + height * 0.08, width * 0.10, height * 0.045, 0, 0, Math.PI * 2); ctx.fill()
+    ctx.shadowBlur = 0
+
+    // --- Tail lights (rear) — red ---
+    ctx.fillStyle = 'rgba(220, 30, 30, 0.95)'
+    ctx.shadowColor = 'rgba(220, 30, 30, 0.6)'
+    ctx.shadowBlur = 5
+    this.roundRect(x + width * 0.10, y + height * 0.90, width * 0.24, height * 0.06, 2); ctx.fill()
+    this.roundRect(x + width * 0.66, y + height * 0.90, width * 0.24, height * 0.06, 2); ctx.fill()
+    ctx.shadowBlur = 0
+    // Tail light inner glow
+    ctx.fillStyle = 'rgba(255, 90, 60, 0.7)'
+    this.roundRect(x + width * 0.13, y + height * 0.91, width * 0.18, height * 0.03, 1); ctx.fill()
+    this.roundRect(x + width * 0.69, y + height * 0.91, width * 0.18, height * 0.03, 1); ctx.fill()
+
+    // --- Badge text (player only) ---
     if (isPlayer && badgeText) {
-      this.ctx.fillStyle = 'rgba(6, 17, 31, 0.74)'
-      this.roundRect(x + width * 0.16, y + height * 0.56, width * 0.68, height * 0.18, 5)
-      this.ctx.fill()
-      this.ctx.fillStyle = '#f3fbff'
-      this.ctx.font = `900 ${Math.max(8, Math.min(11, width * 0.24))}px "Trebuchet MS", "Noto Sans SC", sans-serif`
-      this.ctx.textAlign = 'center'
-      this.ctx.textBaseline = 'middle'
-      this.ctx.fillText(badgeText, x + width / 2, y + height * 0.65)
-      this.ctx.textBaseline = 'alphabetic'
+      ctx.fillStyle = 'rgba(6, 17, 31, 0.74)'
+      this.roundRect(x + width * 0.16, y + height * 0.50, width * 0.68, height * 0.10, 4)
+      ctx.fill()
+      ctx.fillStyle = '#f3fbff'
+      ctx.font = `900 ${Math.max(8, Math.min(11, width * 0.22))}px "Trebuchet MS", "Noto Sans SC", sans-serif`
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      ctx.fillText(badgeText, x + width / 2, y + height * 0.55)
+      ctx.textBaseline = 'alphabetic'
     }
-    this.ctx.restore()
+    ctx.restore()
   }
 
   private drawHud(): void {
@@ -1400,10 +2132,21 @@ export class RaceCarGame {
     this.ctx.fillStyle = GAME_CONFIG.colors.textSub
     this.ctx.font = '600 12px "Noto Sans SC", sans-serif'
     this.ctx.fillText(
-      `${this.run.stageIndex + 1}/3 ${this.currentStageDifficulty().name}  ·  速 ${Math.round(this.currentPlayerSpeed())}  ·  跳 ${this.player.jumpCharges}`,
+      `${this.run.stageIndex + 1}/3 ${this.currentStageDifficulty().name}  ·  速 ${Math.round(this.currentPlayerSpeed())}  ·  ${this.currentVehicleBrand().abilityIcon}${this.player.abilityCharges}`,
       centerX,
       hudTop + 53,
     )
+
+    // Active effect indicators
+    const effects: string[] = []
+    if (this.player.ghostMs > 0) effects.push(`👻 ${Math.ceil(this.player.ghostMs / 1000)}s`)
+    if (this.player.wingMs > 0) effects.push(`🦅 ${Math.ceil(this.player.wingMs / 1000)}s`)
+    if (this.player.laserMs > 0) effects.push(`⚡ ${Math.ceil(this.player.laserMs / 1000)}s`)
+    if (effects.length > 0) {
+      this.ctx.fillStyle = GAME_CONFIG.colors.skill
+      this.ctx.font = '700 12px "Noto Sans SC", sans-serif'
+      this.ctx.fillText(effects.join('  '), centerX, hudTop + 68)
+    }
   }
 
   private drawControls(): void {
@@ -1439,15 +2182,21 @@ export class RaceCarGame {
       variant: 'blue',
       disabled: this.player.laneIndex === GAME_CONFIG.lanes - 1,
     })
+    const abilityBrand = this.currentVehicleBrand()
+    const abilityDisabled = this.player.abilityCharges <= 0
+      || this.player.isAbilityActive
+      || this.player.ghostMs > 0
+      || this.player.wingMs > 0
+      || this.player.laserMs > 0
     this.drawButton({
-      id: 'jump',
+      id: 'ability',
       x: middleX,
       y: row1,
       width: middleWidth,
       height: buttonHeight * 2 + 12,
-      label: `弹跳\n${this.player.jumpCharges}`,
+      label: `${abilityBrand.abilityIcon} ${abilityBrand.abilityName}\n${this.player.abilityCharges}`,
       variant: 'gold',
-      disabled: this.player.jumpCharges <= 0 || this.player.isJumping,
+      disabled: abilityDisabled,
     })
     this.drawButton({
       id: 'boost',
@@ -1455,29 +2204,60 @@ export class RaceCarGame {
       y: row1,
       width: sideWidth,
       height: buttonHeight,
-      label: '加速',
+      label: '油门',
       variant: 'orange',
     })
+    this.drawPedalIcon(rightX, row1, sideWidth, buttonHeight, 'gas')
     this.drawButton({
       id: 'slow',
       x: rightX,
       y: row2,
       width: sideWidth,
       height: buttonHeight,
-      label: '减速',
+      label: '刹车',
       variant: 'cyan',
     })
+    this.drawPedalIcon(rightX, row2, sideWidth, buttonHeight, 'brake')
 
     this.ctx.fillStyle = 'rgba(6, 17, 31, 0.52)'
     this.ctx.fillRect(0, row2 + buttonHeight + 8, width, safeBottom + 16)
   }
 
+  private drawPedalIcon(x: number, y: number, w: number, h: number, kind: 'gas' | 'brake'): void {
+    const cx = x + w / 2
+    const cy = y + h / 2
+    const size = Math.min(w, h) * 0.28
+    this.ctx.save()
+    this.ctx.fillStyle = '#09121f'
+    this.ctx.strokeStyle = '#09121f'
+    this.ctx.lineWidth = 2
+    this.ctx.lineJoin = 'round'
+    if (kind === 'gas') {
+      // Gas pedal: upward chevron (accelerate / go faster)
+      this.ctx.beginPath()
+      this.ctx.moveTo(cx - size, cy + size * 0.7)
+      this.ctx.lineTo(cx, cy - size * 0.7)
+      this.ctx.lineTo(cx + size, cy + size * 0.7)
+      this.ctx.closePath()
+      this.ctx.fill()
+    } else {
+      // Brake: downward chevron (slow down / stop)
+      this.ctx.beginPath()
+      this.ctx.moveTo(cx - size, cy - size * 0.7)
+      this.ctx.lineTo(cx, cy + size * 0.7)
+      this.ctx.lineTo(cx + size, cy - size * 0.7)
+      this.ctx.closePath()
+      this.ctx.fill()
+    }
+    this.ctx.restore()
+  }
+
   private drawStatusPill(x: number, y: number, width: number, height: number): void {
     const label =
       this.player.speedMode === 'boost'
-        ? `加速 ${Math.round(this.player.boostSpeed)}`
+        ? `油门 ${Math.round(this.player.boostSpeed)}`
         : this.player.speedMode === 'slow'
-          ? '减速中'
+          ? '刹车中'
           : '巡航'
     this.ctx.fillStyle = 'rgba(9, 18, 31, 0.62)'
     this.roundRect(x, y, width, height, 8)
@@ -1614,7 +2394,7 @@ export class RaceCarGame {
     this.ctx.fillText(vehicle.name, previewX + 126, previewY + 42)
     this.ctx.fillStyle = GAME_CONFIG.colors.textSub
     this.ctx.font = '700 13px "Noto Sans SC", sans-serif'
-    this.ctx.fillText(`层级 ${vehicle.tier}/10  ·  速度 +${Math.round((vehicle.speedMultiplier - 1) * 100)}%`, previewX + 126, previewY + 68)
+    this.ctx.fillText(`层级 ${vehicle.tier}/10  ·  ${vehicle.abilityIcon} ${vehicle.abilityName}`, previewX + 126, previewY + 68)
     this.ctx.fillText(`颜色：${color.name}  ·  连签 ${this.profile.checkInStreak} 天`, previewX + 126, previewY + 92)
     if (this.profileLoading) {
       this.ctx.fillStyle = GAME_CONFIG.colors.textSub
@@ -1722,27 +2502,190 @@ export class RaceCarGame {
             : `${vehicle.unlockCost}金币`
       this.ctx.fillStyle = equipped ? GAME_CONFIG.colors.skill : owned ? GAME_CONFIG.colors.success : GAME_CONFIG.colors.textSub
       this.ctx.font = '700 11px "Noto Sans SC", sans-serif'
-      this.ctx.fillText(`+${Math.round((vehicle.speedMultiplier - 1) * 100)}% · ${status}`, x + 10, cardY + cardH - 12)
+      this.ctx.fillText(`${vehicle.abilityIcon} +${Math.round((vehicle.speedMultiplier - 1) * 100)}% · ${status}`, x + 10, cardY + cardH - 12)
     })
   }
 
   private drawHelp(): void {
-    this.drawOverlayPanel('玩法说明', [
-      '左右变道躲开车流。',
-      '长按加速超车，长按减速避让。',
-      '阶段 1 结束解锁 3 次弹跳。',
-      '阶段 2 结束弹跳重置为 5 次。',
-      '一共 3 条生命，撞车后可复活 2 次。',
-    ])
+    const { width, height, safeTop, safeBottom } = this.layout
+    this.ctx.fillStyle = 'rgba(3, 9, 18, 0.52)'
+    this.ctx.fillRect(0, 0, width, height)
+
+    const panelX = 22
+    const panelW = width - 44
+    const panelY = safeTop + 54
+    const backY = height - safeBottom - 72
+    const panelBottom = backY - 14
+    const panelH = Math.max(220, panelBottom - panelY)
+
+    this.ctx.fillStyle = GAME_CONFIG.colors.panelStrong
+    this.roundRect(panelX, panelY, panelW, panelH, 8)
+    this.ctx.fill()
+    this.ctx.strokeStyle = GAME_CONFIG.colors.panelBorder
+    this.ctx.stroke()
+
+    this.ctx.textAlign = 'center'
+    this.ctx.fillStyle = GAME_CONFIG.colors.textMain
+    this.ctx.font = '900 24px "Trebuchet MS", "Noto Sans SC", sans-serif'
+    this.ctx.fillText('玩法说明', width / 2, panelY + 38)
+
+    const contentRect = this.helpContentRect()
+    const rows = this.buildHelpRows(contentRect.width - 8)
+    const contentHeight = rows.reduce((total, row) => total + row.height, 0)
+    this.helpScrollMax = Math.max(0, contentHeight - contentRect.height)
+    this.helpScrollY = clamp(this.helpScrollY, 0, this.helpScrollMax)
+
+    this.ctx.save()
+    this.ctx.beginPath()
+    this.ctx.rect(contentRect.x, contentRect.y, contentRect.width, contentRect.height)
+    this.ctx.clip()
+    this.ctx.textAlign = 'left'
+    this.ctx.textBaseline = 'top'
+
+    let cursorY = contentRect.y - this.helpScrollY
+    for (const row of rows) {
+      if (row.kind === 'gap') {
+        cursorY += row.height
+        continue
+      }
+
+      this.ctx.fillStyle = row.kind === 'title' ? GAME_CONFIG.colors.skill : GAME_CONFIG.colors.textMain
+      this.ctx.font = row.kind === 'title'
+        ? '800 15px "Noto Sans SC", sans-serif'
+        : '500 13px "Noto Sans SC", sans-serif'
+      this.ctx.fillText(row.text, contentRect.x + row.indent, cursorY + 2)
+      cursorY += row.height
+    }
+    this.ctx.restore()
+    this.drawHelpScrollBar(contentRect)
+
+    this.ctx.textBaseline = 'alphabetic'
     this.drawButton({
       id: 'back',
       x: 36,
-      y: this.layout.height - this.layout.safeBottom - 86,
-      width: this.layout.width - 72,
-      height: 56,
+      y: backY,
+      width: width - 72,
+      height: 48,
       label: '返回',
       variant: 'ghost',
     })
+  }
+
+  private helpContentRect(): Rect {
+    const { width, height, safeTop, safeBottom } = this.layout
+    const panelY = safeTop + 54
+    const backY = height - safeBottom - 72
+    const contentY = panelY + 64
+    const contentBottom = backY - 28
+    return {
+      x: 38,
+      y: contentY,
+      width: width - 76,
+      height: Math.max(120, contentBottom - contentY),
+    }
+  }
+
+  private helpSections(): HelpSection[] {
+    return [
+      {
+        title: '目标',
+        items: [
+          '三段赛道共 30000 米，限时内抵达终点。',
+          '每完成一段都会进入更高难度，并补充当前车辆技能次数。',
+        ],
+      },
+      {
+        title: '驾驶',
+        items: [
+          '左/右按钮切换相邻车道。',
+          '按住油门持续提速，按住刹车降速拉开距离。',
+          '观察同车道前车速度，提前变道或减速。',
+        ],
+      },
+      {
+        title: '技能',
+        items: [
+          '每辆车拥有不同技能，次数显示在中间按钮。',
+          '鸣笛在三车身内生效，会让前车向有空间的一侧变道。',
+          '弹跳、攻击、隐身和飞行等技能用于处理密集车流。',
+        ],
+      },
+      {
+        title: '生命',
+        items: [
+          '撞车会消耗生命并进入复活流程。',
+          '共 3 条命，可免费复活 2 次，第 3 次撞击后本局结束。',
+        ],
+      },
+      {
+        title: '车辆与金币',
+        items: [
+          '完成比赛、每日签到和群排行奖励可获得金币。',
+          '金币逐级解锁车辆，高阶车辆速度更高且技能不同。',
+          '已拥有车辆可在我的车辆中切换颜色和装备。',
+        ],
+      },
+    ]
+  }
+
+  private buildHelpRows(maxWidth: number): HelpRow[] {
+    const itemFont = '500 13px "Noto Sans SC", sans-serif'
+    const rows: HelpRow[] = []
+
+    this.helpSections().forEach((section, sectionIndex) => {
+      if (sectionIndex > 0) rows.push({ kind: 'gap', text: '', height: 8, indent: 0 })
+      rows.push({ kind: 'title', text: section.title, height: 26, indent: 0 })
+
+      for (const item of section.items) {
+        const wrapped = this.wrapHelpText(item, maxWidth - 18, itemFont)
+        wrapped.forEach((line, lineIndex) => {
+          rows.push({
+            kind: 'item',
+            text: `${lineIndex === 0 ? '- ' : '  '}${line}`,
+            height: 22,
+            indent: 8,
+          })
+        })
+      }
+    })
+
+    return rows
+  }
+
+  private wrapHelpText(text: string, maxWidth: number, font: string): string[] {
+    this.ctx.font = font
+    const lines: string[] = []
+    let line = ''
+
+    for (const char of Array.from(text)) {
+      const next = line + char
+      if (line && this.ctx.measureText(next).width > maxWidth) {
+        lines.push(line)
+        line = char
+      } else {
+        line = next
+      }
+    }
+
+    if (line) lines.push(line)
+    return lines.length > 0 ? lines : ['']
+  }
+
+  private drawHelpScrollBar(rect: Rect): void {
+    if (this.helpScrollMax <= 0) return
+
+    const trackX = rect.x + rect.width + 5
+    const trackY = rect.y
+    const trackH = rect.height
+    const thumbH = Math.max(28, trackH * (trackH / (trackH + this.helpScrollMax)))
+    const thumbY = trackY + (trackH - thumbH) * (this.helpScrollY / this.helpScrollMax)
+
+    this.ctx.fillStyle = 'rgba(255, 255, 255, 0.12)'
+    this.roundRect(trackX, trackY, 3, trackH, 2)
+    this.ctx.fill()
+    this.ctx.fillStyle = 'rgba(255, 217, 94, 0.78)'
+    this.roundRect(trackX, thumbY, 3, thumbH, 2)
+    this.ctx.fill()
   }
 
   private drawPausePanel(): void {

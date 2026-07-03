@@ -13,18 +13,38 @@ export type SceneMode =
   | 'profile'
 export type RunResult = 'win' | 'timeout' | 'crash'
 
+export type AbilityKind =
+  | 'horn'
+  | 'jump'
+  | 'hammer'
+  | 'gun'
+  | 'cannon'
+  | 'bomb'
+  | 'missile'
+  | 'laser'
+  | 'ghost'
+  | 'wing'
+
 export type PlayerState = {
   laneIndex: number
   x: number
   y: number
   speedMode: SpeedMode
   boostSpeed: number
-  isJumping: boolean
-  jumpTimerMs: number
-  jumpInvincibleMs: number
-  jumpAdvanceRemaining: number
-  jumpCharges: number
-  jumpIgnoredVehicleId: number | null
+  // Ability system (replaces universal jump)
+  abilityType: AbilityKind
+  abilityCharges: number
+  isAbilityActive: boolean
+  abilityTimerMs: number
+  abilityInvincibleMs: number
+  abilityAdvanceRemaining: number
+  abilityIgnoredVehicleId: number | null
+  // Timed effects
+  ghostMs: number
+  wingMs: number
+  laserMs: number
+  laserLaneIndex: number
+  // Revival
   reviveCountLeft: number
   reviveUsed: number
   crashCount: number
@@ -52,6 +72,8 @@ export type Vehicle = {
   color: string
   width: number
   height: number
+  x: number
+  laneChangeMs: number
 }
 
 export type SafeSnapshot = {
@@ -73,7 +95,7 @@ export type ButtonId =
   | 'menu'
   | 'left'
   | 'right'
-  | 'jump'
+  | 'ability'
   | 'slow'
   | 'boost'
   | 'revive'
@@ -101,6 +123,12 @@ export type VehicleBrand = {
   badgeText: string
   speedMultiplier: number
   unlockCost: number
+  ability: AbilityKind
+  abilityName: string
+  abilityIcon: string
+  abilityDesc: string
+  abilityCharges: number
+  abilityDurationMs?: number
 }
 
 export type CarColor = {

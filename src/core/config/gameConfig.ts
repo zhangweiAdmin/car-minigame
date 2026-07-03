@@ -1,3 +1,5 @@
+import type { AbilityKind } from '../../game/types'
+
 const NPC_MIN_SPEED = 42
 const NPC_MAX_SPEED = 118
 
@@ -84,17 +86,72 @@ export const GAME_CONFIG = {
     enemyHeightRatio: 0.88,
   },
   vehicleBrands: [
-    { id: 'wuling', tier: 1, name: '五菱宏光', badgeText: '五菱', speedMultiplier: 1, unlockCost: 0 },
-    { id: 'byd', tier: 2, name: '比亚迪', badgeText: 'BYD', speedMultiplier: 1.03, unlockCost: 300 },
-    { id: 'volkswagen', tier: 3, name: '大众', badgeText: 'VW', speedMultiplier: 1.06, unlockCost: 600 },
-    { id: 'lynkco', tier: 4, name: '领克', badgeText: 'LYNK', speedMultiplier: 1.09, unlockCost: 1000 },
-    { id: 'cadillac', tier: 5, name: '凯迪拉克', badgeText: 'CAD', speedMultiplier: 1.12, unlockCost: 1500 },
-    { id: 'audi', tier: 6, name: '奥迪', badgeText: 'AUDI', speedMultiplier: 1.15, unlockCost: 2400 },
-    { id: 'bmw', tier: 7, name: '宝马', badgeText: 'BMW', speedMultiplier: 1.18, unlockCost: 3600 },
-    { id: 'benz', tier: 8, name: '奔驰', badgeText: 'BENZ', speedMultiplier: 1.21, unlockCost: 5200 },
-    { id: 'porsche', tier: 9, name: '保时捷', badgeText: 'POR', speedMultiplier: 1.25, unlockCost: 7200 },
-    { id: 'bugatti', tier: 10, name: '布加迪', badgeText: 'BUG', speedMultiplier: 1.3, unlockCost: 9800 },
-  ],
+    {
+      id: 'wuling', tier: 1, name: '五菱宏光', badgeText: '五菱',
+      speedMultiplier: 1, unlockCost: 0,
+      ability: 'horn', abilityName: '鸣笛', abilityIcon: '📯', abilityDesc: '鸣笛让前方车辆变道让路',
+      abilityCharges: 3,
+    },
+    {
+      id: 'byd', tier: 2, name: '比亚迪', badgeText: 'BYD',
+      speedMultiplier: 1.03, unlockCost: 300,
+      ability: 'jump', abilityName: '弹跳', abilityIcon: '🦘', abilityDesc: '弹跳越过前方一辆车',
+      abilityCharges: 3,
+    },
+    {
+      id: 'volkswagen', tier: 3, name: '大众', badgeText: 'VW',
+      speedMultiplier: 1.06, unlockCost: 600,
+      ability: 'hammer', abilityName: '铁锤', abilityIcon: '🔨', abilityDesc: '击飞当前车道前方一辆车',
+      abilityCharges: 2,
+    },
+    {
+      id: 'lynkco', tier: 4, name: '领克', badgeText: 'LYNK',
+      speedMultiplier: 1.09, unlockCost: 1000,
+      ability: 'gun', abilityName: '机枪', abilityIcon: '🔫', abilityDesc: '击爆当前车道前方 2 辆车',
+      abilityCharges: 2,
+    },
+    {
+      id: 'cadillac', tier: 5, name: '凯迪拉克', badgeText: 'CAD',
+      speedMultiplier: 1.12, unlockCost: 1500,
+      ability: 'cannon', abilityName: '大炮', abilityIcon: '💣', abilityDesc: '击爆当前车道+随机一侧车道各 2 辆车',
+      abilityCharges: 2,
+    },
+    {
+      id: 'audi', tier: 6, name: '奥迪', badgeText: 'AUDI',
+      speedMultiplier: 1.15, unlockCost: 2400,
+      ability: 'bomb', abilityName: '炸弹', abilityIcon: '💥', abilityDesc: '以车为圆心圆形范围内车辆全爆',
+      abilityCharges: 2,
+    },
+    {
+      id: 'bmw', tier: 7, name: '宝马', badgeText: 'BMW',
+      speedMultiplier: 1.18, unlockCost: 3600,
+      ability: 'missile', abilityName: '导弹', abilityIcon: '🚀', abilityDesc: '击爆当前车道可视区所有车辆',
+      abilityCharges: 1,
+    },
+    {
+      id: 'benz', tier: 8, name: '奔驰', badgeText: 'BENZ',
+      speedMultiplier: 1.21, unlockCost: 5200,
+      ability: 'laser', abilityName: '激光', abilityIcon: '⚡', abilityDesc: '当前车道激光持续 3s，穿过即爆',
+      abilityCharges: 1, abilityDurationMs: 3000,
+    },
+    {
+      id: 'porsche', tier: 9, name: '保时捷', badgeText: 'POR',
+      speedMultiplier: 1.25, unlockCost: 7200,
+      ability: 'ghost', abilityName: '隐身', abilityIcon: '👻', abilityDesc: '隐身 4s，无碰撞穿过车辆',
+      abilityCharges: 1, abilityDurationMs: 4000,
+    },
+    {
+      id: 'bugatti', tier: 10, name: '布加迪', badgeText: 'BUG',
+      speedMultiplier: 1.3, unlockCost: 9800,
+      ability: 'wing', abilityName: '翅膀', abilityIcon: '🦅', abilityDesc: '飞行 5s，无视前方所有车辆',
+      abilityCharges: 1, abilityDurationMs: 5000,
+    },
+  ] as const satisfies ReadonlyArray<{
+    id: string; tier: number; name: string; badgeText: string;
+    speedMultiplier: number; unlockCost: number;
+    ability: AbilityKind; abilityName: string; abilityIcon: string;
+    abilityDesc: string; abilityCharges: number; abilityDurationMs?: number;
+  }>,
   carColors: [
     { id: 'cyan', name: '电光青', hex: '#27f5d1' },
     { id: 'red', name: '赛道红', hex: '#ff4d6d' },
