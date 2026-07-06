@@ -17,5 +17,18 @@
     "checkInvalidKey": true,
     "ignoreDevUnusedFiles": true,
     "bigPackageSizeSupport": false
+  },
+  "condition": {
+    "game": {
+      "list": [
+        {
+          "name": "wuling",
+          "pathName": "",
+          "query": "debugVehicle=lynkco",
+          "scene": null,
+          "launchMode": "defalut"
+        }
+      ]
+    }
   }
 }

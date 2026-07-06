@@ -22,8 +22,13 @@ export type AbilityKind =
   | 'bomb'
   | 'missile'
   | 'laser'
-  | 'ghost'
-  | 'wing'
+
+export type AbilityScope =
+  | 'frontVehicles'
+  | 'none'
+  | 'circle'
+  | 'visibleArea'
+  | 'currentLaneDuration'
 
 export type PlayerState = {
   laneIndex: number
@@ -40,8 +45,6 @@ export type PlayerState = {
   abilityAdvanceRemaining: number
   abilityIgnoredVehicleId: number | null
   // Timed effects
-  ghostMs: number
-  wingMs: number
   laserMs: number
   laserLaneIndex: number
   // Revival
@@ -128,6 +131,9 @@ export type VehicleBrand = {
   abilityIcon: string
   abilityDesc: string
   abilityCharges: number
+  abilityScope: AbilityScope
+  abilityRangeCarLengths?: number
+  abilityTargetCount?: number
   abilityDurationMs?: number
 }
 

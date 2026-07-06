@@ -13,9 +13,8 @@ const VEHICLE_BRANDS = [
   { id: 'audi', tier: 6, name: '奥迪', badgeText: 'AUDI', speedMultiplier: 1.15, unlockCost: 2400 },
   { id: 'bmw', tier: 7, name: '宝马', badgeText: 'BMW', speedMultiplier: 1.18, unlockCost: 3600 },
   { id: 'benz', tier: 8, name: '奔驰', badgeText: 'BENZ', speedMultiplier: 1.21, unlockCost: 5200 },
-  { id: 'porsche', tier: 9, name: '保时捷', badgeText: 'POR', speedMultiplier: 1.25, unlockCost: 7200 },
-  { id: 'bugatti', tier: 10, name: '布加迪', badgeText: 'BUG', speedMultiplier: 1.3, unlockCost: 9800 },
 ]
+const VEHICLE_IDS = VEHICLE_BRANDS.map((vehicle) => vehicle.id)
 
 const CAR_COLORS = [
   { id: 'cyan', name: '电光青', hex: '#27f5d1' },
@@ -32,6 +31,14 @@ const CAR_COLORS = [
 
 function dateKey(timestamp = Date.now()) {
   return new Date(timestamp + 8 * 60 * 60 * 1000).toISOString().slice(0, 10)
+}
+
+function normalizeOwnedVehicleIds(ids) {
+  const owned = Array.isArray(ids)
+    ? ids.filter((id, index, list) => VEHICLE_IDS.includes(id) && list.indexOf(id) === index)
+    : []
+  if (owned.length === 0) return ['wuling']
+  return owned.includes('wuling') ? owned : ['wuling', ...owned]
 }
 
 function defaultProfile(openid, now, env) {
@@ -71,12 +78,11 @@ async function ensurePlayer(db, wxContext, now) {
     updatedAt: now,
     env: wxContext.ENV,
   }
+  const ownedVehicleIds = normalizeOwnedVehicleIds(player.ownedVehicleIds)
 
   if (!Number.isFinite(Number(player.coinBalance))) patch.coinBalance = 0
-  if (!Array.isArray(player.ownedVehicleIds) || player.ownedVehicleIds.length === 0) {
-    patch.ownedVehicleIds = ['wuling']
-  }
-  if (!VEHICLE_BRANDS.some((vehicle) => vehicle.id === player.equippedVehicleId)) {
+  patch.ownedVehicleIds = ownedVehicleIds
+  if (!ownedVehicleIds.includes(player.equippedVehicleId)) {
     patch.equippedVehicleId = 'wuling'
   }
   if (!CAR_COLORS.some((color) => color.id === player.selectedColorId)) {
@@ -99,7 +105,7 @@ exports.main = async () => {
 
   return {
     coinBalance: Number(player.coinBalance || 0),
-    ownedVehicleIds: Array.isArray(player.ownedVehicleIds) ? player.ownedVehicleIds : ['wuling'],
+    ownedVehicleIds: normalizeOwnedVehicleIds(player.ownedVehicleIds),
     equippedVehicleId: player.equippedVehicleId || 'wuling',
     selectedColorId: player.selectedColorId || 'cyan',
     canCheckInToday: player.lastCheckInDateKey !== today,

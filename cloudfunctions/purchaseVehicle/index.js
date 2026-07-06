@@ -13,12 +13,19 @@ const VEHICLE_BRANDS = [
   { id: 'audi', tier: 6, name: '奥迪', badgeText: 'AUDI', speedMultiplier: 1.15, unlockCost: 2400 },
   { id: 'bmw', tier: 7, name: '宝马', badgeText: 'BMW', speedMultiplier: 1.18, unlockCost: 3600 },
   { id: 'benz', tier: 8, name: '奔驰', badgeText: 'BENZ', speedMultiplier: 1.21, unlockCost: 5200 },
-  { id: 'porsche', tier: 9, name: '保时捷', badgeText: 'POR', speedMultiplier: 1.25, unlockCost: 7200 },
-  { id: 'bugatti', tier: 10, name: '布加迪', badgeText: 'BUG', speedMultiplier: 1.3, unlockCost: 9800 },
 ]
+const VEHICLE_IDS = VEHICLE_BRANDS.map((vehicle) => vehicle.id)
 
 function dateKey(timestamp = Date.now()) {
   return new Date(timestamp + 8 * 60 * 60 * 1000).toISOString().slice(0, 10)
+}
+
+function normalizeOwnedVehicleIds(ids) {
+  const owned = Array.isArray(ids)
+    ? ids.filter((id, index, list) => VEHICLE_IDS.includes(id) && list.indexOf(id) === index)
+    : []
+  if (owned.length === 0) return ['wuling']
+  return owned.includes('wuling') ? owned : ['wuling', ...owned]
 }
 
 async function ensurePlayer(db, openid, now, env) {
@@ -55,9 +62,7 @@ exports.main = async (event = {}) => {
   const vehicleId = typeof event.vehicleId === 'string' ? event.vehicleId : ''
   const vehicle = VEHICLE_BRANDS.find((item) => item.id === vehicleId)
   const player = await ensurePlayer(db, openid, now, wxContext.ENV)
-  const ownedVehicleIds = Array.isArray(player.ownedVehicleIds) && player.ownedVehicleIds.length > 0
-    ? player.ownedVehicleIds
-    : ['wuling']
+  const ownedVehicleIds = normalizeOwnedVehicleIds(player.ownedVehicleIds)
 
   if (!vehicle) {
     return {
@@ -114,6 +119,7 @@ exports.main = async (event = {}) => {
     data: {
       coinBalance: balanceAfter,
       ownedVehicleIds: nextOwnedVehicleIds,
+      equippedVehicleId: ownedVehicleIds.includes(player.equippedVehicleId) ? player.equippedVehicleId : 'wuling',
       updatedAt: now,
     },
   })

@@ -7,6 +7,9 @@ const HORN_SRC = 'assets/audio/horn.wav'
 const CRASH_SRC = 'assets/audio/crash.wav'
 const EXPLOSION_SRC = 'assets/audio/explosion.wav'
 const POWERUP_SRC = 'assets/audio/powerup.wav'
+const HAMMER_SRC = 'assets/audio/hammer.wav'
+const BULLET_HIT_SRC = 'assets/audio/bullet_hit.wav'
+const CANNON_HIT_SRC = 'assets/audio/cannon_hit.wav'
 
 type DrivingAudioState = {
   isPlaying: boolean
@@ -22,6 +25,9 @@ export class AudioManager {
   private readonly crash: WechatMinigame.InnerAudioContext | null
   private readonly explosion: WechatMinigame.InnerAudioContext | null
   private readonly powerup: WechatMinigame.InnerAudioContext | null
+  private readonly hammer: WechatMinigame.InnerAudioContext | null
+  private readonly bulletHit: WechatMinigame.InnerAudioContext | null
+  private readonly cannonHit: WechatMinigame.InnerAudioContext | null
   private unlocked = false
   private enginePlaying = false
   private boostPlaying = false
@@ -33,6 +39,9 @@ export class AudioManager {
     this.crash = this.createOneShot(CRASH_SRC, 0.86)
     this.explosion = this.createOneShot(EXPLOSION_SRC, 0.82)
     this.powerup = this.createOneShot(POWERUP_SRC, 0.76)
+    this.hammer = this.createOneShot(HAMMER_SRC, 0.84)
+    this.bulletHit = this.createOneShot(BULLET_HIT_SRC, 0.76)
+    this.cannonHit = this.createOneShot(CANNON_HIT_SRC, 0.84)
   }
 
   unlock(): void {
@@ -86,6 +95,18 @@ export class AudioManager {
     this.playOneShot(this.powerup)
   }
 
+  playHammer(): void {
+    this.playOneShot(this.hammer)
+  }
+
+  playBulletHit(): void {
+    this.playOneShot(this.bulletHit)
+  }
+
+  playCannonHit(): void {
+    this.playOneShot(this.cannonHit)
+  }
+
   private playOneShot(audio: WechatMinigame.InnerAudioContext | null): void {
     if (!this.unlocked) return
     if (!audio) return
@@ -124,6 +145,9 @@ export class AudioManager {
     this.crash?.destroy?.()
     this.explosion?.destroy?.()
     this.powerup?.destroy?.()
+    this.hammer?.destroy?.()
+    this.bulletHit?.destroy?.()
+    this.cannonHit?.destroy?.()
   }
 
   private createLoop(src: string, volume: number): WechatMinigame.InnerAudioContext | null {

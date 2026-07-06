@@ -4,11 +4,19 @@ cloud.init({
   env: cloud.DYNAMIC_CURRENT_ENV,
 })
 
-const VEHICLE_IDS = ['wuling', 'byd', 'volkswagen', 'lynkco', 'cadillac', 'audi', 'bmw', 'benz', 'porsche', 'bugatti']
+const VEHICLE_IDS = ['wuling', 'byd', 'volkswagen', 'lynkco', 'cadillac', 'audi', 'bmw', 'benz']
 const COLOR_IDS = ['cyan', 'red', 'yellow', 'blue', 'green', 'orange', 'white', 'black', 'silver', 'pink']
 
 function dateKey(timestamp = Date.now()) {
   return new Date(timestamp + 8 * 60 * 60 * 1000).toISOString().slice(0, 10)
+}
+
+function normalizeOwnedVehicleIds(ids) {
+  const owned = Array.isArray(ids)
+    ? ids.filter((id, index, list) => VEHICLE_IDS.includes(id) && list.indexOf(id) === index)
+    : []
+  if (owned.length === 0) return ['wuling']
+  return owned.includes('wuling') ? owned : ['wuling', ...owned]
 }
 
 async function ensurePlayer(db, openid, now, env) {
@@ -43,16 +51,15 @@ exports.main = async (event = {}) => {
   const openid = wxContext.OPENID
   const now = Date.now()
   const player = await ensurePlayer(db, openid, now, wxContext.ENV)
-  const vehicleId = typeof event.vehicleId === 'string' ? event.vehicleId : player.equippedVehicleId || 'wuling'
+  const ownedVehicleIds = normalizeOwnedVehicleIds(player.ownedVehicleIds)
+  const fallbackVehicleId = ownedVehicleIds.includes(player.equippedVehicleId) ? player.equippedVehicleId : 'wuling'
+  const vehicleId = typeof event.vehicleId === 'string' ? event.vehicleId : fallbackVehicleId
   const colorId = typeof event.colorId === 'string' ? event.colorId : player.selectedColorId || 'cyan'
-  const ownedVehicleIds = Array.isArray(player.ownedVehicleIds) && player.ownedVehicleIds.length > 0
-    ? player.ownedVehicleIds
-    : ['wuling']
 
   if (!VEHICLE_IDS.includes(vehicleId)) {
     return {
       accepted: false,
-      equippedVehicleId: player.equippedVehicleId || 'wuling',
+      equippedVehicleId: fallbackVehicleId,
       selectedColorId: player.selectedColorId || 'cyan',
       reason: 'unknown_vehicle',
     }
@@ -61,7 +68,7 @@ exports.main = async (event = {}) => {
   if (!ownedVehicleIds.includes(vehicleId)) {
     return {
       accepted: false,
-      equippedVehicleId: player.equippedVehicleId || 'wuling',
+      equippedVehicleId: fallbackVehicleId,
       selectedColorId: player.selectedColorId || 'cyan',
       reason: 'not_owned',
     }
@@ -70,7 +77,7 @@ exports.main = async (event = {}) => {
   if (!COLOR_IDS.includes(colorId)) {
     return {
       accepted: false,
-      equippedVehicleId: player.equippedVehicleId || 'wuling',
+      equippedVehicleId: fallbackVehicleId,
       selectedColorId: player.selectedColorId || 'cyan',
       reason: 'unknown_color',
     }
@@ -80,6 +87,7 @@ exports.main = async (event = {}) => {
     data: {
       equippedVehicleId: vehicleId,
       selectedColorId: colorId,
+      ownedVehicleIds,
       updatedAt: now,
     },
   })

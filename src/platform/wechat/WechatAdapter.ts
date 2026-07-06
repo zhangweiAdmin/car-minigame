@@ -244,12 +244,16 @@ export class WechatAdapter {
   }
 
   private normalizeProfile(profile: PlayerProfile): PlayerProfile {
-    const ownedVehicleIds = Array.isArray(profile.ownedVehicleIds) && profile.ownedVehicleIds.length > 0
-      ? profile.ownedVehicleIds
-      : [GAME_CONFIG.vehicleBrands[0].id]
+    const vehicleIds: string[] = GAME_CONFIG.vehicleBrands.map((vehicle) => vehicle.id)
+    const ownedVehicleIds = Array.isArray(profile.ownedVehicleIds)
+      ? profile.ownedVehicleIds.filter((id, index, list) => vehicleIds.includes(id) && list.indexOf(id) === index)
+      : []
+    if (ownedVehicleIds.length === 0) ownedVehicleIds.push(GAME_CONFIG.vehicleBrands[0].id)
+    if (!ownedVehicleIds.includes(GAME_CONFIG.vehicleBrands[0].id)) ownedVehicleIds.unshift(GAME_CONFIG.vehicleBrands[0].id)
     const equippedVehicleId = GAME_CONFIG.vehicleBrands.some((vehicle) => vehicle.id === profile.equippedVehicleId)
-      ? profile.equippedVehicleId
-      : ownedVehicleIds[0]
+      && ownedVehicleIds.includes(profile.equippedVehicleId)
+        ? profile.equippedVehicleId
+        : ownedVehicleIds[0]
     const selectedColorId = GAME_CONFIG.carColors.some((color) => color.id === profile.selectedColorId)
       ? profile.selectedColorId
       : GAME_CONFIG.carColors[0].id
