@@ -626,9 +626,12 @@ export class RaceCarGame {
     if (this.player.laserMs > 0) {
       this.player.laserMs = Math.max(0, this.player.laserMs - dtMs)
       const destroyRange = this.visibleWorldRange()
+      const laserLaneIndex = this.player.laneIndex
+      const laserStartWorldY = this.playerLaserStartWorldY()
       let hitCount = 0
+      this.player.laserLaneIndex = laserLaneIndex
       this.vehicles = this.vehicles.filter((v) => {
-        if (v.laneIndex === this.player.laserLaneIndex && v.worldY > this.run.totalDistance && v.worldY < destroyRange.max) {
+        if (v.laneIndex === laserLaneIndex && v.worldY > laserStartWorldY && v.worldY < destroyRange.max) {
           hitCount += 1
           this.spawnVehicleBurst(v, GAME_CONFIG.colors.blue)
           return false
@@ -1121,6 +1124,14 @@ export class RaceCarGame {
 
   private worldYFromScreenY(screenY: number): number {
     return this.run.totalDistance + (this.player.y - screenY) / GAME_CONFIG.worldToPx
+  }
+
+  private playerFrontScreenY(): number {
+    return this.playerVisualRect().y
+  }
+
+  private playerLaserStartWorldY(): number {
+    return this.worldYFromScreenY(this.playerFrontScreenY())
   }
 
   private randomEnemySpeed(difficulty = this.currentStageDifficulty()): number {
@@ -1940,9 +1951,13 @@ export class RaceCarGame {
   private drawActiveAbilityEffects(): void {
     if (this.player.laserMs <= 0) return
 
-    const x = this.snapPx(this.laneCenterX(this.player.laserLaneIndex))
-    const { height, laneWidth } = this.layout
+    const playerRect = this.playerVisualRect()
+    const x = this.snapPx(this.player.x)
+    const emitterY = this.snapPx(playerRect.y + playerRect.height * 0.08)
+    const flareY = this.snapPx(playerRect.y - 2)
+    const { laneWidth } = this.layout
     const pulse = 0.75 + Math.sin(this.run.elapsedMs * 0.035) * 0.25
+    const beamEndY = -20
 
     this.ctx.save()
     this.ctx.globalAlpha = 0.24 + pulse * 0.12
@@ -1950,17 +1965,25 @@ export class RaceCarGame {
     this.ctx.lineWidth = laneWidth * 0.36
     this.ctx.lineCap = 'round'
     this.ctx.beginPath()
-    this.ctx.moveTo(x, -20)
-    this.ctx.lineTo(x, height + 20)
+    this.ctx.moveTo(x, emitterY)
+    this.ctx.lineTo(x, beamEndY)
     this.ctx.stroke()
 
     this.ctx.globalAlpha = 0.74
     this.ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)'
     this.ctx.lineWidth = Math.max(3, laneWidth * 0.07)
     this.ctx.beginPath()
-    this.ctx.moveTo(x, -20)
-    this.ctx.lineTo(x, height + 20)
+    this.ctx.moveTo(x, emitterY)
+    this.ctx.lineTo(x, beamEndY)
     this.ctx.stroke()
+
+    this.ctx.globalAlpha = 0.82
+    this.ctx.fillStyle = 'rgba(255, 255, 255, 0.92)'
+    this.ctx.shadowColor = GAME_CONFIG.colors.blue
+    this.ctx.shadowBlur = Math.max(10, laneWidth * 0.28)
+    this.ctx.beginPath()
+    this.ctx.arc(x, flareY, Math.max(4, laneWidth * 0.09), 0, Math.PI * 2)
+    this.ctx.fill()
     this.ctx.restore()
   }
 
