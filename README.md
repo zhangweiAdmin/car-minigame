@@ -17,15 +17,17 @@ npm run build
 
 - `src/`：TypeScript 游戏源码。
 - `game.js`：构建后的小游戏入口文件。
-- `open-data/`：微信开放数据域群排行榜。
-- `cloudfunctions/`：微信云开发 CloudBase 云函数。
+- `open-data/`：微信开放数据域好友排行榜。
+- `server/`：自建 Node.js 后端服务，承接登录、成绩、金币和车辆逻辑。
+- `cloudfunctions/`：历史云函数实现，仅作迁移参考。
 - `docs/`：产品、UI 和落地评审文档。
 
 ## 微信能力
 
-首版按双轨群排行榜实现：
+当前版本按好友排行榜 + 自建后端实现：
 
-- 群同玩展示：开放数据域读取 `race_best_time`。
-- 云端存档：云函数写入 `players`、`runs`、`group_scores`、`group_sessions`。
+- 好友同玩展示：开放数据域读取 `race_best_time` / `endless_best_distance`。
+- 后端存档：小游戏主域通过 `.env` 注入的服务地址调用 `server/` HTTP API。
+- 微信云函数链路已从主域调用中移除。
 
-上线前需要在微信开发者工具中把 `project.config.json` 的 `appid` 替换成真实“小游戏 AppID”，并开通云开发环境。不要使用“小程序 AppID”，否则开发者工具会自动切换到小程序模式并寻找 `app.json`。
+上线前需要在微信开发者工具中把 `project.config.json` 的 `appid` 替换成真实“小游戏 AppID”。自建后端需要配置微信 `WECHAT_APP_SECRET`，否则服务会使用开发期客户端 ID 兜底登录。

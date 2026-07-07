@@ -1,4 +1,5 @@
 const SCORE_KEY = 'race_best_time'
+const ENDLESS_SCORE_KEY = 'endless_best_distance'
 const MAX_RUN_MS = 240000
 const REVIVE_PENALTY_MS = 10000
 
@@ -122,8 +123,11 @@ function parseScore(user, key) {
     return {
       nickname: user.nickname || user.nickName || '玩家',
       avatarUrl: user.avatarUrl || '',
+      gameMode: value.gameMode === 'endless' || key === ENDLESS_SCORE_KEY ? 'endless' : 'race',
       bestTimeMs: Number(value.bestTimeMs || value.elapsedMs || MAX_RUN_MS),
       elapsedMs: Number(value.elapsedMs || value.bestTimeMs || MAX_RUN_MS),
+      distance: Number(value.distance || value.bestDistance || 0),
+      bestDistance: Number(value.bestDistance || value.distance || 0),
       reviveUsed: Number(value.reviveUsed || 0),
       rankScoreMs: Number(value.rankScoreMs || 0),
       stageReached: Number(value.stageReached || 1),
@@ -136,6 +140,8 @@ function parseScore(user, key) {
 }
 
 function scoreRankMs(score) {
+  if (score.gameMode === 'endless') return -Number(score.distance || score.bestDistance || 0)
+
   if (score.finished) {
     return score.rankScoreMs || score.elapsedMs + score.reviveUsed * REVIVE_PENALTY_MS
   }
@@ -144,6 +150,12 @@ function scoreRankMs(score) {
 }
 
 function sortScores(a, b) {
+  if (a.gameMode === 'endless' || b.gameMode === 'endless') {
+    const distanceDiff = Number(b.distance || b.bestDistance || 0) - Number(a.distance || a.bestDistance || 0)
+    if (distanceDiff !== 0) return distanceDiff
+    return a.elapsedMs - b.elapsedMs
+  }
+
   if (a.finished !== b.finished) return a.finished ? -1 : 1
   if (a.finished && b.finished) {
     const rankDiff = scoreRankMs(a) - scoreRankMs(b)
@@ -159,8 +171,17 @@ function formatTime(ms) {
   return `${(ms / 1000).toFixed(2)}s`
 }
 
-function drawRankList(scores) {
-  const panel = drawShell('群排行榜')
+function formatDistance(distance) {
+  const meters = Math.max(0, Math.floor(Number(distance) || 0))
+  return meters >= 1000 ? `${(meters / 1000).toFixed(2)}km` : `${meters}m`
+}
+
+function rankTitle(gameMode) {
+  return gameMode === 'endless' ? '无尽好友排行榜' : '竞速好友排行榜'
+}
+
+function drawRankList(scores, gameMode) {
+  const panel = drawShell(rankTitle(gameMode))
   const listX = panel.x + 18
   const headerY = panel.y + 82
 
@@ -202,9 +223,11 @@ function drawRankList(scores) {
     ctx.fillText(name, listX + 54, rowY + 26)
 
     ctx.textAlign = 'right'
-    ctx.fillStyle = score.finished ? '#53d86a' : '#a9bfd3'
+    ctx.fillStyle = score.finished || score.gameMode === 'endless' ? '#53d86a' : '#a9bfd3'
     ctx.font = '800 14px sans-serif'
-    const resultText = score.finished
+    const resultText = score.gameMode === 'endless'
+      ? `${formatDistance(score.distance || score.bestDistance)} ${formatTime(score.elapsedMs)}`
+      : score.finished
       ? `${formatTime(score.elapsedMs)} 复${score.reviveUsed}`
       : `阶段 ${score.stageReached}`
     ctx.fillText(resultText, panel.x + panel.width - 18, rowY + 26)
@@ -217,29 +240,28 @@ function drawRankList(scores) {
     ctx.fillStyle = '#a9bfd3'
     ctx.textBaseline = 'middle'
     ctx.font = '600 15px sans-serif'
-    normalizeLines('群里还没有成绩，先跑一局吧。', panel.width - 52).forEach((line, index) => {
+    normalizeLines('还没有好友成绩，先跑一局吧。', panel.width - 52).forEach((line, index) => {
       ctx.fillText(line, logicalWidth / 2, panel.y + 132 + index * 24)
     })
     ctx.textBaseline = 'alphabetic'
   }
 }
 
-function renderGroupRank(message) {
+function renderFriendRank(message) {
   resize(message)
-  const key = typeof message.key === 'string' ? message.key : SCORE_KEY
-  const shareTicket = typeof message.shareTicket === 'string' ? message.shareTicket : undefined
-  const groupid = typeof message.groupid === 'string' ? message.groupid : undefined
+  const gameMode = message.gameMode === 'endless' ? 'endless' : 'race'
+  const baseKey = gameMode === 'endless' ? ENDLESS_SCORE_KEY : SCORE_KEY
+  const key = typeof message.key === 'string' ? message.key : baseKey
+  const title = rankTitle(gameMode)
 
-  if (!shareTicket && !groupid) {
-    drawMessage('群排行榜', ['请从微信群分享卡片进入', '再查看群排行榜。'])
+  if (!key || !wx.getFriendCloudStorage) {
+    drawMessage(title, ['好友榜暂不可用', '请稍后再试。'])
     return
   }
 
-  drawMessage('群排行榜', '正在加载群成绩...')
+  drawMessage(title, '正在加载好友成绩...')
 
-  wx.getGroupCloudStorage({
-    shareTicket,
-    groupid,
+  wx.getFriendCloudStorage({
     keyList: [key],
     success(res) {
       const data = Array.isArray(res.data) ? res.data : []
@@ -247,10 +269,10 @@ function renderGroupRank(message) {
         .map((user) => parseScore(user, key))
         .filter(Boolean)
         .sort(sortScores)
-      drawRankList(scores)
+      drawRankList(scores, gameMode)
     },
     fail() {
-      drawMessage('群排行榜', ['群成绩读取失败', '请稍后再试。'])
+      drawMessage(title, ['好友成绩读取失败', '请稍后再试。'])
     },
   })
 }
@@ -263,7 +285,7 @@ wx.onMessage((message) => {
     return
   }
 
-  if (message.type === 'renderGroupRank') {
-    renderGroupRank(message)
+  if (message.type === 'renderFriendRank') {
+    renderFriendRank(message)
   }
 })

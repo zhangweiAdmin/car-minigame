@@ -14,6 +14,10 @@ export const GAME_CONFIG = {
     boost: 132,
   },
   boostAccelerationPerSecond: 34,
+  brakeTierMultiplier: {
+    min: 1,
+    max: 1.45,
+  },
   maxBoostSpeed: 220,
   enemySpeedUnitsPerSecond: {
     min: NPC_MIN_SPEED,
@@ -91,48 +95,88 @@ export const GAME_CONFIG = {
       speedMultiplier: 1, unlockCost: 0,
       ability: 'horn', abilityName: '鸣笛', abilityIcon: '📯', abilityDesc: '三车身内让前方 1 辆车变道让路',
       abilityCharges: 3, abilityScope: 'frontVehicles', abilityRangeCarLengths: 3, abilityTargetCount: 1,
+      visualStyle: {
+        bodyShape: 'box', trimLevel: 0, gloss: 0.2,
+        spoiler: false, racingStripes: 0, hoodScoop: false,
+        lightBar: false, glowColor: null, underglow: false, neonAccent: false,
+      },
     },
     {
       id: 'byd', tier: 2, name: '比亚迪', badgeText: 'BYD',
       speedMultiplier: 1.03, unlockCost: 300,
       ability: 'jump', abilityName: '弹跳', abilityIcon: '🦘', abilityDesc: '无距离限制，弹跳越过前方车辆',
       abilityCharges: 5, abilityScope: 'none',
+      visualStyle: {
+        bodyShape: 'sedan', trimLevel: 0, gloss: 0.3,
+        spoiler: false, racingStripes: 0, hoodScoop: false,
+        lightBar: false, glowColor: null, underglow: false, neonAccent: false,
+      },
     },
     {
       id: 'volkswagen', tier: 3, name: '大众', badgeText: 'VW',
       speedMultiplier: 1.06, unlockCost: 600,
       ability: 'hammer', abilityName: '铁锤', abilityIcon: '🔨', abilityDesc: '三车身内击飞前方 1 辆车',
       abilityCharges: 4, abilityScope: 'frontVehicles', abilityRangeCarLengths: 3, abilityTargetCount: 1,
+      visualStyle: {
+        bodyShape: 'sedan', trimLevel: 1, gloss: 0.4,
+        spoiler: false, racingStripes: 1, hoodScoop: false,
+        lightBar: false, glowColor: null, underglow: false, neonAccent: false,
+      },
     },
     {
       id: 'lynkco', tier: 4, name: '领克', badgeText: 'LYNK',
       speedMultiplier: 1.09, unlockCost: 1000,
       ability: 'gun', abilityName: '机枪', abilityIcon: '︻╦', abilityDesc: '三车身内射击当前和相邻车道前方 2 辆',
       abilityCharges: 5, abilityScope: 'frontVehicles', abilityRangeCarLengths: 3, abilityTargetCount: 2,
+      visualStyle: {
+        bodyShape: 'sport', trimLevel: 1, gloss: 0.55,
+        spoiler: true, racingStripes: 2, hoodScoop: false,
+        lightBar: false, glowColor: '#27f5d1', underglow: false, neonAccent: false,
+      },
     },
     {
       id: 'cadillac', tier: 5, name: '凯迪拉克', badgeText: 'CAD',
       speedMultiplier: 1.12, unlockCost: 1500,
       ability: 'cannon', abilityName: '大炮', abilityIcon: '◉━', abilityDesc: '四车身内命中前车，击毁当前车道连续 3 辆',
       abilityCharges: 5, abilityScope: 'frontVehicles', abilityRangeCarLengths: 4, abilityTargetCount: 3,
+      visualStyle: {
+        bodyShape: 'sport', trimLevel: 2, gloss: 0.65,
+        spoiler: true, racingStripes: 2, hoodScoop: true,
+        lightBar: false, glowColor: '#ff9f43', underglow: true, neonAccent: false,
+      },
     },
     {
       id: 'audi', tier: 6, name: '奥迪', badgeText: 'AUDI',
       speedMultiplier: 1.15, unlockCost: 2400,
       ability: 'bomb', abilityName: '炸弹', abilityIcon: '💥', abilityDesc: '四车身半径内方圆一圈车辆全爆',
       abilityCharges: 3, abilityScope: 'circle', abilityRangeCarLengths: 4,
+      visualStyle: {
+        bodyShape: 'super', trimLevel: 2, gloss: 0.75,
+        spoiler: true, racingStripes: 2, hoodScoop: true,
+        lightBar: true, glowColor: '#4ec5ff', underglow: true, neonAccent: false,
+      },
     },
     {
       id: 'bmw', tier: 7, name: '宝马', badgeText: 'BMW',
       speedMultiplier: 1.18, unlockCost: 3600,
       ability: 'missile', abilityName: '导弹', abilityIcon: '🚀', abilityDesc: '五车身内锁定目标，击爆可视区域车辆',
       abilityCharges: 3, abilityScope: 'visibleArea', abilityRangeCarLengths: 5,
+      visualStyle: {
+        bodyShape: 'super', trimLevel: 3, gloss: 0.85,
+        spoiler: true, racingStripes: 2, hoodScoop: true,
+        lightBar: true, glowColor: '#4ec5ff', underglow: true, neonAccent: true,
+      },
     },
     {
       id: 'benz', tier: 8, name: '奔驰', badgeText: 'BENZ',
       speedMultiplier: 1.21, unlockCost: 5200,
       ability: 'laser', abilityName: '激光', abilityIcon: '⚡', abilityDesc: '当前车道前方车辆，激光持续 5s',
       abilityCharges: 3, abilityScope: 'currentLaneDuration', abilityDurationMs: 5000,
+      visualStyle: {
+        bodyShape: 'hyper', trimLevel: 3, gloss: 0.95,
+        spoiler: true, racingStripes: 2, hoodScoop: true,
+        lightBar: true, glowColor: '#ffd95e', underglow: true, neonAccent: true,
+      },
     },
   ] as const satisfies ReadonlyArray<{
     id: string; tier: number; name: string; badgeText: string;
@@ -140,6 +184,12 @@ export const GAME_CONFIG = {
     ability: AbilityKind; abilityName: string; abilityIcon: string;
     abilityDesc: string; abilityCharges: number; abilityScope: AbilityScope;
     abilityRangeCarLengths?: number; abilityTargetCount?: number; abilityDurationMs?: number;
+    visualStyle: {
+      bodyShape: 'box' | 'sedan' | 'sport' | 'super' | 'hyper';
+      trimLevel: number; gloss: number;
+      spoiler: boolean; racingStripes: number; hoodScoop: boolean;
+      lightBar: boolean; glowColor: string | null; underglow: boolean; neonAccent: boolean;
+    };
   }>,
   carColors: [
     { id: 'cyan', name: '电光青', hex: '#27f5d1' },
@@ -180,5 +230,7 @@ export const GAME_CONFIG = {
 } as const
 
 export const SCORE_STORAGE_KEY = 'race_car_best_score'
+export const ENDLESS_SCORE_STORAGE_KEY = 'race_car_endless_best_score'
 export const SAVE_STORAGE_KEY = 'race_car_run_save'
 export const USER_CLOUD_SCORE_KEY = 'race_best_time'
+export const USER_CLOUD_ENDLESS_SCORE_KEY = 'endless_best_distance'

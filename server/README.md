@@ -1,0 +1,30 @@
+# Car Minigame Server
+
+Self-hosted backend for the WeChat mini game. It replaces the previous
+CloudBase function calls with HTTP endpoints.
+
+## Environment
+
+Create `server/.env` on the server:
+
+```ini
+GAME_SERVER_PORT=3100
+WECHAT_APPID=your_minigame_appid
+WECHAT_APP_SECRET=your_minigame_secret
+GAME_SERVER_DATA_FILE=/opt/car-minigame-server/data/db.json
+```
+
+If `WECHAT_APP_SECRET` is not configured, the server falls back to a
+persistent client id so development can continue. Configure the WeChat
+secret before production launch.
+
+## Endpoints
+
+- `GET /health`
+- `POST /api/login`
+- `GET /api/profile`
+- `POST /api/runs/start`
+- `POST /api/scores/submit`
+- `POST /api/check-in`
+- `POST /api/vehicles/purchase`
+- `POST /api/vehicles/equip`

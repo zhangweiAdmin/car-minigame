@@ -46,3 +46,9 @@ export function formatResultTime(ms: number): string {
   const seconds = Math.max(0, ms / 1000)
   return `${seconds.toFixed(2)}s`
 }
+
+export function formatDistance(distance: number): string {
+  const meters = Math.max(0, Math.floor(distance))
+  if (meters >= 1000) return `${(meters / 1000).toFixed(2)}km`
+  return `${meters}m`
+}

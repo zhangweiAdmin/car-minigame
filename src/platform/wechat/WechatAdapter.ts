@@ -1,43 +1,53 @@
-import { GAME_CONFIG, SCORE_STORAGE_KEY, USER_CLOUD_SCORE_KEY } from '../../core/config/gameConfig'
+import {
+  ENDLESS_SCORE_STORAGE_KEY,
+  GAME_CONFIG,
+  SCORE_STORAGE_KEY,
+  USER_CLOUD_ENDLESS_SCORE_KEY,
+  USER_CLOUD_SCORE_KEY,
+} from '../../core/config/gameConfig'
 import type {
   BestScore,
   CheckInResult,
   EquipVehicleResult,
-  GroupContext,
-  GroupRewardResult,
   PlayerProfile,
   PurchaseVehicleResult,
+  RunMode,
   ScorePayload,
   SubmitScoreResult,
 } from '../../game/types'
 
-type CloudFunctionResult<T> = {
-  result?: T
+const API_TOKEN_STORAGE_KEY = 'race_car_api_token'
+const CLIENT_ID_STORAGE_KEY = 'race_car_client_id'
+
+type LoginResponse = {
+  token?: string
+  authMode?: 'wechat' | 'client'
+  profile?: PlayerProfile
+}
+
+type ApiError = Error & {
+  status?: number
 }
 
 export class WechatAdapter {
-  private cloudReady = false
   private openDataContext: WechatMinigame.OpenDataContext | null = null
-  private groupContext: GroupContext | null = null
+  private loginPromise: Promise<boolean> | null = null
+  private readonly apiBaseUrl: string
 
   constructor(private readonly canvas: WechatMinigame.Canvas) {
-    this.initCloud()
+    this.apiBaseUrl = this.normalizeApiBaseUrl(typeof __API_BASE_URL__ === 'string' ? __API_BASE_URL__ : '')
     this.initOpenData()
     this.setupShare()
-    this.refreshGroupContext()
-  }
-
-  getGroupContext(): GroupContext | null {
-    return this.groupContext
+    void this.ensureApiSession()
   }
 
   getSharedCanvas(): WechatMinigame.Canvas | null {
     return this.openDataContext?.canvas ?? null
   }
 
-  loadBestScore(): BestScore | null {
+  loadBestScore(gameMode: RunMode = 'race'): BestScore | null {
     try {
-      return (wx?.getStorageSync<BestScore>(SCORE_STORAGE_KEY) ?? null) || null
+      return (wx?.getStorageSync<BestScore>(this.scoreStorageKey(gameMode)) ?? null) || null
     } catch {
       return null
     }
@@ -45,56 +55,43 @@ export class WechatAdapter {
 
   saveBestScore(score: BestScore): void {
     try {
-      wx?.setStorageSync(SCORE_STORAGE_KEY, score)
+      wx?.setStorageSync(this.scoreStorageKey(score.gameMode ?? 'race'), score)
     } catch {
       // Storage failure should not break a finished run.
     }
   }
 
-  async startRun(): Promise<string | null> {
-    const result = await this.callCloudFunction<{ runId?: string }>('startRun', {
+  async startRun(gameMode: RunMode): Promise<string | null> {
+    const result = await this.callApi<{ runId?: string }>('POST', '/api/runs/start', {
       clientStartedAt: Date.now(),
+      gameMode,
     })
     return result?.runId ?? null
   }
 
   async submitScore(payload: ScorePayload): Promise<SubmitScoreResult | null> {
     this.writeUserCloudScore(payload)
-    return this.callCloudFunction<SubmitScoreResult>('submitScore', {
+    return this.callApi<SubmitScoreResult>('POST', '/api/scores/submit', {
       ...payload,
       clientSubmittedAt: Date.now(),
     })
   }
 
   async getProfile(): Promise<PlayerProfile | null> {
-    const result = await this.callCloudFunction<PlayerProfile>('getProfile', {})
+    const result = await this.callApi<PlayerProfile>('GET', '/api/profile')
     return result ? this.normalizeProfile(result) : null
   }
 
   async claimDailyCheckIn(): Promise<CheckInResult | null> {
-    return this.callCloudFunction<CheckInResult>('claimDailyCheckIn', {})
+    return this.callApi<CheckInResult>('POST', '/api/check-in', {})
   }
 
   async purchaseVehicle(vehicleId: string): Promise<PurchaseVehicleResult | null> {
-    return this.callCloudFunction<PurchaseVehicleResult>('purchaseVehicle', { vehicleId })
+    return this.callApi<PurchaseVehicleResult>('POST', '/api/vehicles/purchase', { vehicleId })
   }
 
   async equipVehicle(vehicleId: string, colorId?: string): Promise<EquipVehicleResult | null> {
-    return this.callCloudFunction<EquipVehicleResult>('equipVehicle', { vehicleId, colorId })
-  }
-
-  async claimGroupRankReward(): Promise<GroupRewardResult | null> {
-    const groupIdHash = this.groupContext?.groupIdHash
-    if (!groupIdHash) {
-      return {
-        accepted: false,
-        amount: 0,
-        coinBalance: 0,
-        reason: 'missing_group',
-      }
-    }
-
-    return this.callCloudFunction<GroupRewardResult>('claimGroupRankReward', { groupIdHash })
+    return this.callApi<EquipVehicleResult>('POST', '/api/vehicles/equip', { vehicleId, colorId })
   }
 
   async shareResult(payload: { title: string; imageUrl?: string; query?: string }): Promise<void> {
@@ -102,35 +99,21 @@ export class WechatAdapter {
     wx.shareAppMessage(payload)
   }
 
-  showGroupRank(width: number, height: number, dpr: number): void {
+  showFriendRank(width: number, height: number, dpr: number, gameMode: RunMode): void {
     const context = this.openDataContext
     if (!context) return
     context.postMessage({
-      type: 'renderGroupRank',
-      key: USER_CLOUD_SCORE_KEY,
+      type: 'renderFriendRank',
+      key: this.userCloudScoreKey(gameMode),
+      gameMode,
       width,
       height,
       dpr,
-      shareTicket: this.groupContext?.shareTicket,
-      groupIdHash: this.groupContext?.groupIdHash,
     })
   }
 
-  clearGroupRank(): void {
+  clearFriendRank(): void {
     this.openDataContext?.postMessage({ type: 'clear' })
-  }
-
-  private initCloud(): void {
-    if (!wx?.cloud) return
-    try {
-      wx.cloud.init({
-        traceUser: true,
-      })
-      this.cloudReady = true
-      void this.callCloudFunction('login', {})
-    } catch {
-      this.cloudReady = false
-    }
   }
 
   private initOpenData(): void {
@@ -144,10 +127,10 @@ export class WechatAdapter {
 
   private setupShare(): void {
     try {
-      wx?.showShareMenu?.({ withShareTicket: true })
-      wx?.updateShareMenu?.({ withShareTicket: true })
+      wx?.showShareMenu?.({})
+      wx?.updateShareMenu?.({})
       wx?.onShareAppMessage?.(() => ({
-        title: '我在竞速小汽车跑出了好成绩，来群里挑战我！',
+        title: '我在竞速小汽车跑出了好成绩，快来挑战我！',
         query: 'from=share',
       }))
     } catch {
@@ -155,92 +138,216 @@ export class WechatAdapter {
     }
   }
 
-  private refreshGroupContext(): void {
-    const enterOptions = wx?.getEnterOptionsSync?.()
-    this.groupContext = {
-      shareTicket: enterOptions?.shareTicket,
-      scene: enterOptions?.scene,
-    }
-
-    wx?.onShow?.((options) => {
-      const shareTicket = typeof options.shareTicket === 'string' ? options.shareTicket : undefined
-      this.groupContext = {
-        ...this.groupContext,
-        shareTicket: shareTicket ?? this.groupContext?.shareTicket,
-        scene: typeof options.scene === 'number' ? options.scene : this.groupContext?.scene,
-      }
-      void this.resolveGroup()
-    })
-
-    void this.resolveGroup()
-  }
-
-  private async resolveGroup(): Promise<void> {
-    if (!wx?.getGroupEnterInfo) return
-
-    const info = await new Promise<Record<string, unknown> | null>((resolve) => {
-      try {
-        wx.getGroupEnterInfo?.({
-          success: (res) => resolve(res),
-          fail: () => resolve(null),
-        })
-      } catch {
-        resolve(null)
-      }
-    })
-
-    if (!info) return
-
-    const cloudID = typeof info.cloudID === 'string' ? info.cloudID : undefined
-    const groupData = cloudID && wx?.cloud?.CloudID ? wx.cloud.CloudID(cloudID) : undefined
-    const result = await this.callCloudFunction<{ groupIdHash?: string }>('resolveGroup', {
-      groupData,
-      encryptedData: info.encryptedData,
-      iv: info.iv,
-    })
-
-    this.groupContext = {
-      ...this.groupContext,
-      groupIdHash: result?.groupIdHash ?? this.groupContext?.groupIdHash,
-    }
-  }
-
   private writeUserCloudScore(payload: ScorePayload): void {
     if (!wx?.setUserCloudStorage) return
 
+    const gameMode = payload.gameMode
+    const bestScore = this.loadBestScore(gameMode)
     const rankScoreMs = payload.elapsedMs + payload.reviveUsed * GAME_CONFIG.economy.revivePenaltyMsForRank
     const value = JSON.stringify({
-      bestTimeMs: payload.bestTimeMs,
-      elapsedMs: payload.elapsedMs,
-      stageReached: payload.stageReached,
-      finished: payload.finished,
-      reviveUsed: payload.reviveUsed,
-      rankScoreMs,
+      gameMode,
+      ...this.friendRankScorePayload(payload, bestScore, rankScoreMs),
       result: payload.result,
       updatedAt: Date.now(),
     })
 
     try {
       wx.setUserCloudStorage({
-        KVDataList: [{ key: USER_CLOUD_SCORE_KEY, value }],
+        KVDataList: [{ key: this.userCloudScoreKey(gameMode), value }],
       })
     } catch {
       // The cloud score is a social enhancement; local result remains valid.
     }
   }
 
-  private async callCloudFunction<T>(name: string, data: Record<string, unknown>): Promise<T | null> {
-    if (!this.cloudReady || !wx?.cloud?.callFunction) return null
+  private friendRankScorePayload(payload: ScorePayload, bestScore: BestScore | null, rankScoreMs: number): Record<string, unknown> {
+    if (payload.gameMode === 'endless') {
+      const bestDistance = Math.max(
+        Number(bestScore?.bestDistance || 0),
+        Number(payload.bestDistance || 0),
+        Number(payload.distance || 0),
+      )
+
+      return {
+        bestTimeMs: payload.bestTimeMs,
+        elapsedMs: payload.elapsedMs,
+        distance: bestDistance,
+        bestDistance,
+        stageReached: payload.stageReached,
+        finished: bestDistance > 0,
+        reviveUsed: payload.reviveUsed,
+        rankScoreMs: -bestDistance,
+      }
+    }
+
+    const hasFinishedBest = Boolean(bestScore?.finished || payload.finished)
+    const bestTimeMs = hasFinishedBest
+      ? Number(bestScore?.bestTimeMs || payload.bestTimeMs || payload.elapsedMs)
+      : Number(payload.bestTimeMs || payload.elapsedMs)
+    const elapsedMs = hasFinishedBest ? bestTimeMs : payload.elapsedMs
+
+    return {
+      bestTimeMs,
+      elapsedMs,
+      distance: payload.distance,
+      bestDistance: payload.bestDistance,
+      stageReached: hasFinishedBest ? 3 : payload.stageReached,
+      finished: hasFinishedBest,
+      reviveUsed: payload.finished && payload.elapsedMs === elapsedMs ? payload.reviveUsed : 0,
+      rankScoreMs: hasFinishedBest ? bestTimeMs : rankScoreMs,
+    }
+  }
+
+  private scoreStorageKey(gameMode: RunMode): string {
+    return gameMode === 'endless' ? ENDLESS_SCORE_STORAGE_KEY : SCORE_STORAGE_KEY
+  }
+
+  private userCloudScoreKey(gameMode: RunMode): string {
+    return gameMode === 'endless' ? USER_CLOUD_ENDLESS_SCORE_KEY : USER_CLOUD_SCORE_KEY
+  }
+
+  private async callApi<T>(
+    method: WechatMinigame.RequestMethod,
+    path: string,
+    data?: Record<string, unknown>,
+    retry = true,
+  ): Promise<T | null> {
+    if (!this.apiBaseUrl || !wx?.request) return null
+    const ready = await this.ensureApiSession()
+    if (!ready) return null
 
     try {
-      const response = (await wx.cloud.callFunction({
-        name,
-        data,
-      })) as CloudFunctionResult<T>
-      return response.result ?? null
-    } catch {
+      return await this.request<T>(method, path, data, this.getStoredToken())
+    } catch (error) {
+      const apiError = error as ApiError
+      if (retry && apiError.status === 401) {
+        this.clearStoredToken()
+        this.loginPromise = null
+        const refreshed = await this.ensureApiSession()
+        if (refreshed) return this.callApi<T>(method, path, data, false)
+      }
       return null
     }
+  }
+
+  private async ensureApiSession(): Promise<boolean> {
+    if (!this.apiBaseUrl || !wx?.request) return false
+    if (this.getStoredToken()) return true
+    if (!this.loginPromise) {
+      this.loginPromise = this.login()
+    }
+    return this.loginPromise
+  }
+
+  private async login(): Promise<boolean> {
+    const code = await this.wxLoginCode()
+    const clientId = this.getClientId()
+    try {
+      const result = await this.request<LoginResponse>('POST', '/api/login', { code, clientId })
+      if (!result?.token) return false
+      this.storeToken(result.token)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  private wxLoginCode(): Promise<string> {
+    if (!wx?.login) return Promise.resolve('')
+    return new Promise((resolve) => {
+      try {
+        wx.login?.({
+          timeout: 8000,
+          success: (res) => resolve(typeof res.code === 'string' ? res.code : ''),
+          fail: () => resolve(''),
+        })
+      } catch {
+        resolve('')
+      }
+    })
+  }
+
+  private request<T>(
+    method: WechatMinigame.RequestMethod,
+    path: string,
+    data?: Record<string, unknown>,
+    token?: string,
+  ): Promise<T> {
+    const url = `${this.apiBaseUrl}${path}`
+    const header: Record<string, string> = {
+      'Content-Type': 'application/json',
+    }
+    if (token) header.Authorization = `Bearer ${token}`
+
+    return new Promise((resolve, reject) => {
+      try {
+        wx?.request?.<T | { error?: string }>({
+          url,
+          method,
+          data,
+          header,
+          timeout: 10000,
+          success: (res) => {
+            const status = Number(res.statusCode || 0)
+            if (status >= 200 && status < 300) {
+              resolve(res.data as T)
+              return
+            }
+            const error = new Error(
+              res.data && typeof res.data === 'object' && 'error' in res.data
+                ? String(res.data.error)
+                : `HTTP ${status}`,
+            ) as ApiError
+            error.status = status
+            reject(error)
+          },
+          fail: (error) => reject(error),
+        })
+      } catch (error) {
+        reject(error)
+      }
+    })
+  }
+
+  private getStoredToken(): string {
+    try {
+      const token = wx?.getStorageSync<string>(API_TOKEN_STORAGE_KEY)
+      return typeof token === 'string' ? token : ''
+    } catch {
+      return ''
+    }
+  }
+
+  private storeToken(token: string): void {
+    try {
+      wx?.setStorageSync(API_TOKEN_STORAGE_KEY, token)
+    } catch {
+      // API will retry login on the next request.
+    }
+  }
+
+  private clearStoredToken(): void {
+    try {
+      wx?.removeStorageSync?.(API_TOKEN_STORAGE_KEY)
+    } catch {
+      // Nothing else to clear.
+    }
+  }
+
+  private getClientId(): string {
+    try {
+      const existing = wx?.getStorageSync<string>(CLIENT_ID_STORAGE_KEY)
+      if (typeof existing === 'string' && existing) return existing
+      const clientId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`
+      wx?.setStorageSync(CLIENT_ID_STORAGE_KEY, clientId)
+      return clientId
+    } catch {
+      return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`
+    }
+  }
+
+  private normalizeApiBaseUrl(value: string): string {
+    return value.replace(/\/+$/, '')
   }
 
   private normalizeProfile(profile: PlayerProfile): PlayerProfile {

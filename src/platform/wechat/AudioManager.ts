@@ -33,19 +33,35 @@ export class AudioManager {
   private boostPlaying = false
 
   constructor() {
+    this.configureInnerAudioOption()
     this.engine = this.createLoop('assets/audio/engine_loop.wav', 0)
     this.boost = this.createLoop('assets/audio/boost_loop.wav', 0)
-    this.horn = this.createOneShot(HORN_SRC, 0.7)
-    this.crash = this.createOneShot(CRASH_SRC, 0.86)
-    this.explosion = this.createOneShot(EXPLOSION_SRC, 0.82)
-    this.powerup = this.createOneShot(POWERUP_SRC, 0.76)
-    this.hammer = this.createOneShot(HAMMER_SRC, 0.84)
-    this.bulletHit = this.createOneShot(BULLET_HIT_SRC, 0.76)
-    this.cannonHit = this.createOneShot(CANNON_HIT_SRC, 0.84)
+    this.horn = this.createOneShot(HORN_SRC, 1.0)
+    this.crash = this.createOneShot(CRASH_SRC, 1.0)
+    this.explosion = this.createOneShot(EXPLOSION_SRC, 1.0)
+    this.powerup = this.createOneShot(POWERUP_SRC, 0.95)
+    this.hammer = this.createOneShot(HAMMER_SRC, 1.0)
+    this.bulletHit = this.createOneShot(BULLET_HIT_SRC, 0.95)
+    this.cannonHit = this.createOneShot(CANNON_HIT_SRC, 1.0)
   }
 
   unlock(): void {
+    this.configureInnerAudioOption()
     this.unlocked = true
+  }
+
+  private configureInnerAudioOption(): void {
+    if (typeof wx === 'undefined') return
+    const setInnerAudioOption = (wx as unknown as {
+      setInnerAudioOption?: (opts: Record<string, boolean>) => void
+    }).setInnerAudioOption
+    if (!setInnerAudioOption) return
+
+    try {
+      setInnerAudioOption.call(wx, { obeyMuteSwitch: false, speakerOn: true })
+    } catch {
+      // ignore
+    }
   }
 
   update(state: DrivingAudioState): void {
@@ -63,17 +79,18 @@ export class AudioManager {
     )
     const isBoosting = state.speedMode === 'boost'
     const boostRatio = isBoosting ? speedRatio : 0
-    const engineVolume = isBoosting ? 0.42 + speedRatio * 0.20 : 0.36 + speedRatio * 0.24
-    const boostVolume = isBoosting ? 0.14 + boostRatio * 0.50 : 0
+    const engineVolume = isBoosting ? 0.9 + speedRatio * 0.1 : 0.78 + speedRatio * 0.18
+    const enginePlaybackRate = isBoosting ? 0.98 + speedRatio * 0.22 : 0.92 + speedRatio * 0.12
+    const boostVolume = isBoosting ? 0.18 + boostRatio * 0.28 : 0
 
     this.setVolume(this.engine, engineVolume)
     this.ensurePlaying('engine')
-    this.setPlaybackRate(this.engine, 0.78 + speedRatio * 0.18)
+    this.setPlaybackRate(this.engine, enginePlaybackRate)
 
     this.setVolume(this.boost, boostVolume)
     if (isBoosting) {
       this.ensurePlaying('boost')
-      this.setPlaybackRate(this.boost, 0.86 + boostRatio * 0.2)
+      this.setPlaybackRate(this.boost, 0.92 + boostRatio * 0.18)
     } else {
       this.pauseTrack('boost')
     }
@@ -124,7 +141,8 @@ export class AudioManager {
     audio.src = src
     audio.loop = false
     audio.volume = volume
-    audio.obeyMuteSwitch = true
+    audio.obeyMuteSwitch = false
+    ;(audio as unknown as Record<string, unknown>).webAudio = false
     return audio
   }
 
@@ -157,7 +175,8 @@ export class AudioManager {
     audio.src = src
     audio.loop = true
     audio.volume = volume
-    audio.obeyMuteSwitch = true
+    audio.obeyMuteSwitch = false
+    ;(audio as unknown as Record<string, unknown>).webAudio = false
     return audio
   }
 

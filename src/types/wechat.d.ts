@@ -1,5 +1,6 @@
 declare const wx: WechatMinigame.Wx | undefined
 declare const __wxConfig: { envVersion?: string } | undefined
+declare const __API_BASE_URL__: string | undefined
 
 declare namespace WechatMinigame {
   type Callback<T = unknown> = (res: T) => void
@@ -52,16 +53,13 @@ declare namespace WechatMinigame {
     postMessage(message: Record<string, unknown>): void
   }
 
-  type Cloud = {
-    init(options?: Record<string, unknown>): void
-    callFunction(options: {
-      name: string
-      data?: Record<string, unknown>
-      success?: Callback
-      fail?: Callback
-      complete?: Callback
-    }): Promise<{ result?: unknown }>
-    CloudID?(cloudId: string): unknown
+  type RequestMethod = 'GET' | 'POST' | 'PUT' | 'DELETE'
+
+  type RequestResult<T = unknown> = {
+    data: T
+    statusCode: number
+    header?: Record<string, string>
+    errMsg?: string
   }
 
   type InnerAudioContext = {
@@ -78,7 +76,6 @@ declare namespace WechatMinigame {
 
   type Wx = {
     env?: { USER_DATA_PATH?: string }
-    cloud?: Cloud
     createCanvas(): Canvas
     createInnerAudioContext?(): InnerAudioContext
     getSystemInfoSync(): SystemInfo
@@ -88,22 +85,31 @@ declare namespace WechatMinigame {
     onTouchCancel(callback: Callback<TouchEvent>): void
     onShow?(callback: Callback<Record<string, unknown>>): void
     onHide?(callback: Callback<Record<string, unknown>>): void
-    getEnterOptionsSync?(): { shareTicket?: string; scene?: number; query?: Record<string, string> }
+    getEnterOptionsSync?(): { scene?: number; query?: Record<string, string> }
     showShareMenu?(options?: Record<string, unknown>): void
     updateShareMenu?(options?: Record<string, unknown>): void
     onShareAppMessage?(callback: () => SharePayload): void
     shareAppMessage?(payload: SharePayload): void
+    login?(options: {
+      timeout?: number
+      success?: Callback<{ code: string; errMsg?: string }>
+      fail?: Callback
+      complete?: Callback
+    }): void
+    request?<T = unknown>(options: {
+      url: string
+      data?: unknown
+      method?: RequestMethod
+      header?: Record<string, string>
+      timeout?: number
+      success?: Callback<RequestResult<T>>
+      fail?: Callback
+      complete?: Callback
+    }): void
     setStorageSync(key: string, data: unknown): void
     getStorageSync<T = unknown>(key: string): T
     removeStorageSync?(key: string): void
     getOpenDataContext?(): OpenDataContext
-    getGroupEnterInfo?(options: {
-      allowSingleChat?: boolean
-      needGroupOpenID?: boolean
-      success?: Callback<Record<string, unknown>>
-      fail?: Callback
-      complete?: Callback
-    }): void
     setUserCloudStorage?(options: {
       KVDataList: Array<{ key: string; value: string }>
       success?: Callback

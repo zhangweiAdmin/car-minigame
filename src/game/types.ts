@@ -1,6 +1,7 @@
 import type { Rect } from '../core/math'
 
 export type SpeedMode = 'slow' | 'cruise' | 'boost'
+export type RunMode = 'race' | 'endless'
 export type SceneMode =
   | 'menu'
   | 'playing'
@@ -56,6 +57,7 @@ export type PlayerState = {
 }
 
 export type RunState = {
+  gameMode: RunMode
   elapsedMs: number
   totalDistance: number
   stageIndex: number
@@ -109,7 +111,8 @@ export type ButtonId =
   | 'checkIn'
   | 'vehicle'
   | 'color'
-  | 'claimGroupReward'
+  | 'rankRace'
+  | 'rankEndless'
 
 export type Button = Rect & {
   id: ButtonId
@@ -135,6 +138,22 @@ export type VehicleBrand = {
   abilityRangeCarLengths?: number
   abilityTargetCount?: number
   abilityDurationMs?: number
+  visualStyle: VehicleVisualStyle
+}
+
+export type BodyShape = 'box' | 'sedan' | 'sport' | 'super' | 'hyper'
+
+export type VehicleVisualStyle = {
+  bodyShape: BodyShape
+  trimLevel: number
+  gloss: number
+  spoiler: boolean
+  racingStripes: number
+  hoodScoop: boolean
+  lightBar: boolean
+  glowColor: string | null
+  underglow: boolean
+  neonAccent: boolean
 }
 
 export type CarColor = {
@@ -187,40 +206,24 @@ export type EquipVehicleResult = {
   reason?: 'not_owned' | 'unknown_vehicle' | 'unknown_color'
 }
 
-export type GroupRewardResult = {
-  accepted: boolean
-  amount: number
-  coinBalance: number
-  rank?: number
-  participantCount?: number
-  reason?:
-    | 'missing_group'
-    | 'not_ranked'
-    | 'not_finished'
-    | 'rank_not_rewarded'
-    | 'already_claimed'
-}
-
 export type ScorePayload = {
+  gameMode: RunMode
   runId: string | null
   elapsedMs: number
   bestTimeMs: number
+  distance: number
+  bestDistance: number
   stageReached: number
   finished: boolean
   reviveUsed: number
   result: RunResult
-  groupIdHash?: string
 }
 
 export type BestScore = {
+  gameMode?: RunMode
   bestTimeMs: number
+  bestDistance?: number
   finished: boolean
   stageReached: number
   updatedAt: number
-}
-
-export type GroupContext = {
-  groupIdHash?: string
-  shareTicket?: string
-  scene?: number
 }

@@ -2,6 +2,7 @@ import { GAME_CONFIG } from '../core/config/gameConfig'
 import {
   clamp,
   easeOutCubic,
+  formatDistance,
   formatResultTime,
   formatTime,
   intersects,
@@ -12,14 +13,15 @@ import {
 import { AudioManager } from '../platform/wechat/AudioManager'
 import { WechatAdapter } from '../platform/wechat/WechatAdapter'
 import type {
+  AbilityKind,
   BestScore,
   Button,
   ButtonId,
   CarColor,
-  GroupRewardResult,
   PlayerState,
   PlayerProfile,
   RunRewardResult,
+  RunMode,
   RunResult,
   RunState,
   SafeSnapshot,
@@ -66,6 +68,13 @@ type HelpRow = {
   text: string
   height: number
   indent: number
+}
+
+type NpcCarSprite = {
+  canvas: WechatMinigame.Canvas
+  logicalWidth: number
+  logicalHeight: number
+  padding: number
 }
 
 type VisualEffect = {
@@ -132,6 +141,8 @@ export class RaceCarGame {
   private readonly adapter: WechatAdapter
   private readonly audio: AudioManager
   private readonly buttons: Button[] = []
+  private readonly trafficLaneBuckets: Vehicle[][] = Array.from({ length: GAME_CONFIG.lanes }, () => [])
+  private readonly npcCarSpriteCache = new Map<string, NpcCarSprite>()
 
   private layout: Layout = INITIAL_LAYOUT
   private mode: SceneMode = 'menu'
@@ -140,12 +151,15 @@ export class RaceCarGame {
   private profile: PlayerProfile
   private vehicles: Vehicle[] = []
   private bestScore: BestScore | null = null
+  private bestEndlessScore: BestScore | null = null
+  private selectedRunMode: RunMode = 'race'
+  private rankRunMode: RunMode = 'race'
+  private previewVehicleId: string | null = null
   private safeSnapshot: SafeSnapshot | null = null
   private profileLoading: Promise<void> | null = null
   private profileLoaded = false
   private isStartingRun = false
   private lastRunReward: RunRewardResult | null = null
-  private lastGroupReward: GroupRewardResult | null = null
   private activeHold: SpeedMode | null = null
   private activeHoldTouchId: number | null = null
   private lastFrameMs = 0
@@ -177,6 +191,8 @@ export class RaceCarGame {
   private bulletEffects: BulletEffect[] = []
   private cannonEffects: CannonEffect[] = []
   private debugVehicleBrand: VehicleBrand | null = null
+  private backgroundGradient: CanvasGradient | null = null
+  private backgroundGradientHeight = 0
 
   constructor() {
     if (typeof wx === 'undefined' || !wx) {
@@ -187,7 +203,8 @@ export class RaceCarGame {
     this.ctx = this.canvas.getContext('2d')
     this.adapter = new WechatAdapter(this.canvas)
     this.audio = new AudioManager()
-    this.bestScore = this.adapter.loadBestScore()
+    this.bestScore = this.adapter.loadBestScore('race')
+    this.bestEndlessScore = this.adapter.loadBestScore('endless')
     this.debugVehicleBrand = this.resolveDebugVehicleBrand()
     this.profile = this.createFallbackProfile()
     this.player = this.createInitialPlayer()
@@ -240,8 +257,9 @@ export class RaceCarGame {
     }
   }
 
-  private createInitialRun(): RunState {
+  private createInitialRun(gameMode: RunMode = this.selectedRunMode): RunState {
     return {
+      gameMode,
       elapsedMs: 0,
       totalDistance: 0,
       stageIndex: 0,
@@ -340,6 +358,13 @@ export class RaceCarGame {
     return this.currentVehicleBrand().speedMultiplier
   }
 
+  private vehicleBrakeMultiplier(): number {
+    const brand = this.currentVehicleBrand()
+    const maxTier = GAME_CONFIG.vehicleBrands[GAME_CONFIG.vehicleBrands.length - 1]?.tier ?? brand.tier
+    const tierProgress = maxTier > 1 ? clamp((brand.tier - 1) / (maxTier - 1), 0, 1) : 0
+    return lerp(GAME_CONFIG.brakeTierMultiplier.min, GAME_CONFIG.brakeTierMultiplier.max, tierProgress)
+  }
+
   private bindTouchEvents(): void {
     wx?.onTouchStart((event) => {
       for (const touch of event.changedTouches) {
@@ -382,7 +407,7 @@ export class RaceCarGame {
       this.lastFrameMs = Date.now()
       this.resize()
       if (this.mode === 'rank' && this.rankOpened) {
-        this.adapter.showGroupRank(this.layout.width, this.layout.height, this.layout.dpr)
+        this.adapter.showFriendRank(this.layout.width, this.layout.height, this.layout.dpr, this.rankRunMode)
       }
     })
   }
@@ -432,6 +457,7 @@ export class RaceCarGame {
     this.canvas.width = Math.floor(width * dpr)
     this.canvas.height = Math.floor(height * dpr)
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    this.npcCarSpriteCache.clear()
     this.player.y = playerY
     this.player.x = this.laneCenterX(this.player.laneIndex)
     this.vehicles = this.vehicles.map((vehicle) => ({
@@ -473,7 +499,7 @@ export class RaceCarGame {
     this.updateVehicles(dt, dtMs)
     this.updateSafeSnapshot()
 
-    if (this.run.elapsedMs >= GAME_CONFIG.maxRunMs) {
+    if (!this.isEndlessRun() && this.run.elapsedMs >= GAME_CONFIG.maxRunMs) {
       this.finishRun('timeout')
       return
     }
@@ -493,6 +519,11 @@ export class RaceCarGame {
     this.run.stageDistance += distanceDelta
     if (syncRoad) this.addRoadOffset(this.distanceToVisualPx(distanceDelta))
 
+    if (this.isEndlessRun()) {
+      this.updateEndlessDifficultyProgress()
+      return
+    }
+
     while (this.run.stageIndex < GAME_CONFIG.stageDistances.length) {
       const target = GAME_CONFIG.stageDistances[this.run.stageIndex]
       if (this.run.stageDistance < target) return
@@ -510,6 +541,15 @@ export class RaceCarGame {
     }
   }
 
+  private updateEndlessDifficultyProgress(): void {
+    const stageDistance = GAME_CONFIG.stageDistances[0] || 10000
+    const rawStageIndex = Math.floor(this.run.totalDistance / stageDistance)
+    const stageIndex = clamp(rawStageIndex, 0, GAME_CONFIG.stageDifficulty.length - 1)
+    this.run.stageIndex = stageIndex
+    this.run.stageDistance = this.run.totalDistance - stageIndex * stageDistance
+    this.run.highestStageReached = Math.max(this.run.highestStageReached, stageIndex + 1)
+  }
+
   private updateBoost(dt: number): void {
     const cruiseSpeed = GAME_CONFIG.speedUnitsPerSecond.cruise * this.vehicleSpeedMultiplier()
     const maxBoostSpeed = this.currentStageDifficulty().maxBoostSpeed * this.vehicleSpeedMultiplier()
@@ -522,11 +562,12 @@ export class RaceCarGame {
       return
     }
     if (this.player.speedMode === 'slow') {
-      // Decelerate toward slow speed
-      const slowSpeed = this.currentStageDifficulty().enemySpeed.min
+      // Decelerate only the player car toward its own brake speed.
+      const slowSpeed = GAME_CONFIG.speedUnitsPerSecond.slow
+      const brakeRate = GAME_CONFIG.boostAccelerationPerSecond * 1.6 * this.vehicleBrakeMultiplier()
       this.player.boostSpeed = Math.max(
         slowSpeed,
-        this.player.boostSpeed - GAME_CONFIG.boostAccelerationPerSecond * 1.6 * dt,
+        this.player.boostSpeed - brakeRate * dt,
       )
       return
     }
@@ -591,25 +632,22 @@ export class RaceCarGame {
   }
 
   private updateVisualEffects(dtMs: number): void {
-    for (const effect of this.visualEffects) {
-      effect.remainingMs -= dtMs
-    }
-    this.visualEffects = this.visualEffects.filter((effect) => effect.remainingMs > 0)
+    this.compactTimedEffects(this.visualEffects, dtMs)
+    this.compactTimedEffects(this.hammerEffects, dtMs)
+    this.compactTimedEffects(this.bulletEffects, dtMs)
+    this.compactTimedEffects(this.cannonEffects, dtMs)
+  }
 
-    for (const effect of this.hammerEffects) {
+  private compactTimedEffects<T extends { remainingMs: number }>(effects: T[], dtMs: number): void {
+    let activeCount = 0
+    for (const effect of effects) {
       effect.remainingMs -= dtMs
+      if (effect.remainingMs > 0) {
+        effects[activeCount] = effect
+        activeCount += 1
+      }
     }
-    this.hammerEffects = this.hammerEffects.filter((effect) => effect.remainingMs > 0)
-
-    for (const effect of this.bulletEffects) {
-      effect.remainingMs -= dtMs
-    }
-    this.bulletEffects = this.bulletEffects.filter((effect) => effect.remainingMs > 0)
-
-    for (const effect of this.cannonEffects) {
-      effect.remainingMs -= dtMs
-    }
-    this.cannonEffects = this.cannonEffects.filter((effect) => effect.remainingMs > 0)
+    effects.length = activeCount
   }
 
   private visibleWorldRange(): { min: number; max: number } {
@@ -650,20 +688,38 @@ export class RaceCarGame {
 
     this.resolveTrafficSpacing()
 
-    this.vehicles = this.vehicles.filter((vehicle) => {
+    let activeVehicleCount = 0
+    for (const vehicle of this.vehicles) {
       const y = this.vehicleScreenY(vehicle)
-      return y < this.layout.height + 180 && y > -260
-    })
+      if (y < this.layout.height + 180 && y > -260) {
+        this.vehicles[activeVehicleCount] = vehicle
+        activeVehicleCount += 1
+      }
+    }
+    this.vehicles.length = activeVehicleCount
   }
 
   private resolveTrafficSpacing(): void {
     const difficulty = this.currentStageDifficulty()
-    const safeDistance = this.trafficSafeDistanceUnits(difficulty)
     const minPhysicalGap = this.minimumNpcGapUnits()
+    const safeDistance = Math.max(difficulty.safeDistanceUnits, minPhysicalGap)
+    const laneBuckets = this.trafficLaneBuckets
+
     for (let lane = 0; lane < GAME_CONFIG.lanes; lane += 1) {
-      const laneCars = this.vehicles
-        .filter((vehicle) => vehicle.laneIndex === lane)
-        .sort((a, b) => a.worldY - b.worldY)
+      laneBuckets[lane].length = 0
+    }
+
+    for (const vehicle of this.vehicles) {
+      if (vehicle.laneIndex >= 0 && vehicle.laneIndex < GAME_CONFIG.lanes) {
+        laneBuckets[vehicle.laneIndex].push(vehicle)
+      }
+    }
+
+    for (let lane = 0; lane < GAME_CONFIG.lanes; lane += 1) {
+      const laneCars = laneBuckets[lane]
+      if (laneCars.length < 2) continue
+
+      laneCars.sort((a, b) => a.worldY - b.worldY)
 
       for (let index = 1; index < laneCars.length; index += 1) {
         const back = laneCars[index - 1]
@@ -859,9 +915,13 @@ export class RaceCarGame {
     this.mode = 'result'
 
     const elapsedMs = result === 'timeout' ? GAME_CONFIG.maxRunMs : this.run.elapsedMs
-    const finished = result === 'win'
+    const isEndless = this.isEndlessRun()
+    const finished = isEndless || result === 'win'
+    const distance = this.run.totalDistance
     const score: BestScore = {
+      gameMode: this.run.gameMode,
       bestTimeMs: elapsedMs,
+      bestDistance: distance,
       finished,
       stageReached: this.run.highestStageReached,
       updatedAt: Date.now(),
@@ -872,7 +932,12 @@ export class RaceCarGame {
       return
     }
 
-    if (finished && (!this.bestScore?.finished || elapsedMs < this.bestScore.bestTimeMs)) {
+    if (isEndless) {
+      if (!this.bestEndlessScore || distance > (this.bestEndlessScore.bestDistance ?? 0)) {
+        this.bestEndlessScore = score
+        this.adapter.saveBestScore(score)
+      }
+    } else if (finished && (!this.bestScore?.finished || elapsedMs < this.bestScore.bestTimeMs)) {
       this.bestScore = score
       this.adapter.saveBestScore(score)
     } else if (!this.bestScore && !finished) {
@@ -880,15 +945,18 @@ export class RaceCarGame {
       this.adapter.saveBestScore(score)
     }
 
+    const bestForMode = isEndless ? this.bestEndlessScore : this.bestScore
     void this.adapter.submitScore({
+      gameMode: this.run.gameMode,
       runId: this.run.runId,
       elapsedMs,
-      bestTimeMs: this.bestScore?.bestTimeMs ?? elapsedMs,
+      bestTimeMs: bestForMode?.bestTimeMs ?? elapsedMs,
+      distance,
+      bestDistance: bestForMode?.bestDistance ?? distance,
       stageReached: this.run.highestStageReached,
       finished,
       reviveUsed: this.reviveUsedCount(),
       result,
-      groupIdHash: this.adapter.getGroupContext()?.groupIdHash,
     }).then((response) => {
       if (!response?.runReward) return
       this.lastRunReward = response.runReward
@@ -902,9 +970,10 @@ export class RaceCarGame {
     })
   }
 
-  private async startRun(): Promise<void> {
+  private async startRun(gameMode: RunMode = this.selectedRunMode): Promise<void> {
     if (this.isStartingRun) return
     this.isStartingRun = true
+    this.selectedRunMode = gameMode
     this.audio.unlock()
     this.showNotice('加载车辆...')
     await this.ensureProfileLoaded()
@@ -912,9 +981,8 @@ export class RaceCarGame {
     this.mode = 'playing'
     this.rankOpened = false
     this.lastRunReward = null
-    this.lastGroupReward = null
     this.player = this.createInitialPlayer()
-    this.run = this.createInitialRun()
+    this.run = this.createInitialRun(gameMode)
     this.vehicles = []
     this.safeSnapshot = null
     this.spawnTimerMs = 0
@@ -923,7 +991,7 @@ export class RaceCarGame {
     this.noticeTimerMs = 0
     this.lastSnapshotDistance = 0
     this.lastSnapshotMs = 0
-    this.showNotice(this.debugVehicleBrand ? `测试车型：${this.debugVehicleBrand.name}` : '冲刺开始！')
+    this.showNotice(this.debugVehicleBrand ? `测试车型：${this.debugVehicleBrand.name}` : gameMode === 'endless' ? '无尽开始！' : '冲刺开始！')
     this.seedInitialTraffic()
     this.syncAudio()
 
@@ -933,7 +1001,7 @@ export class RaceCarGame {
       return
     }
 
-    const runId = await this.adapter.startRun()
+    const runId = await this.adapter.startRun(gameMode)
     if (this.mode === 'playing') {
       this.run.runId = runId
     }
@@ -942,13 +1010,20 @@ export class RaceCarGame {
 
   private openRank(): void {
     this.rankReturnMode = this.mode
+    this.rankRunMode = this.selectedRunMode
     this.mode = 'rank'
     this.rankOpened = true
-    this.adapter.showGroupRank(this.layout.width, this.layout.height, this.layout.dpr)
+    this.adapter.showFriendRank(this.layout.width, this.layout.height, this.layout.dpr, this.rankRunMode)
+  }
+
+  private switchRankMode(gameMode: RunMode): void {
+    if (this.rankRunMode === gameMode) return
+    this.rankRunMode = gameMode
+    this.adapter.showFriendRank(this.layout.width, this.layout.height, this.layout.dpr, this.rankRunMode)
   }
 
   private closeRank(): void {
-    this.adapter.clearGroupRank()
+    this.adapter.clearFriendRank()
     this.rankOpened = false
     this.mode = this.rankReturnMode === 'rank' ? 'menu' : this.rankReturnMode
   }
@@ -960,8 +1035,11 @@ export class RaceCarGame {
     })
   }
 
+  private isEndlessRun(): boolean {
+    return this.run.gameMode === 'endless'
+  }
+
   private currentPlayerSpeed(): number {
-    if (this.player.speedMode === 'slow') return this.currentStageDifficulty().enemySpeed.min
     return this.player.boostSpeed
   }
 
@@ -1472,6 +1550,8 @@ export class RaceCarGame {
     if (!vehicle) return
 
     const owned = this.profile.ownedVehicleIds.includes(vehicleId)
+    const wasPreviewing = this.previewVehicleId === vehicleId
+    this.previewVehicleId = vehicleId
     if (owned) {
       const result = await this.adapter.equipVehicle(vehicleId, this.profile.selectedColorId)
       if (!result || !result.accepted) {
@@ -1486,6 +1566,18 @@ export class RaceCarGame {
       }
       this.player.boostSpeed = GAME_CONFIG.speedUnitsPerSecond.boost * this.vehicleSpeedMultiplier()
       this.showNotice(`已使用${vehicle.name}`)
+      return
+    }
+
+    const previous = GAME_CONFIG.vehicleBrands.find((item) => item.tier === vehicle.tier - 1)
+    const lockedByTier = previous ? !this.profile.ownedVehicleIds.includes(previous.id) : false
+    if (lockedByTier) {
+      this.showNotice(`${vehicle.name} ${vehicle.unlockCost}金币，需先解锁上一层`)
+      return
+    }
+
+    if (!wasPreviewing) {
+      this.showNotice(`${vehicle.name} ${vehicle.unlockCost}金币`)
       return
     }
 
@@ -1553,33 +1645,6 @@ export class RaceCarGame {
     this.showNotice(`已切换${color.name}`)
   }
 
-  private async claimGroupRankReward(): Promise<void> {
-    const result = await this.adapter.claimGroupRankReward()
-    if (!result) {
-      this.showNotice('群榜奖励暂不可用')
-      return
-    }
-
-    this.lastGroupReward = result
-    if (result.accepted) {
-      this.profile = {
-        ...this.profile,
-        coinBalance: result.coinBalance,
-      }
-      this.showNotice(`群榜金币 +${result.amount}`)
-      return
-    }
-
-    const messageByReason: Record<string, string> = {
-      missing_group: '请从微信群进入',
-      not_ranked: '今日群榜暂无成绩',
-      not_finished: '通关后才能领奖',
-      rank_not_rewarded: '当前名次暂无奖励',
-      already_claimed: '今日已领取',
-    }
-    this.showNotice(messageByReason[result.reason ?? ''] ?? '暂不可领取')
-  }
-
   private handleTouchStart(x: number, y: number, touchId: number): void {
     const button = this.hitButton(x, y)
     if ((!button || button.disabled) && this.beginHelpScroll(x, y, touchId)) return
@@ -1588,7 +1653,14 @@ export class RaceCarGame {
 
     switch (button.id) {
       case 'start':
+        void this.startRun(button.payload === 'endless' ? 'endless' : 'race')
+        break
       case 'restart':
+        if (this.mode === 'result') {
+          this.mode = 'menu'
+          this.showNotice('请选择游戏模式')
+          break
+        }
         void this.startRun()
         break
       case 'help':
@@ -1615,8 +1687,11 @@ export class RaceCarGame {
       case 'color':
         if (button.payload) void this.selectColor(button.payload)
         break
-      case 'claimGroupReward':
-        void this.claimGroupRankReward()
+      case 'rankRace':
+        this.switchRankMode('race')
+        break
+      case 'rankEndless':
+        this.switchRankMode('endless')
         break
       case 'closeRank':
         this.closeRank()
@@ -1775,10 +1850,13 @@ export class RaceCarGame {
 
   private drawBackground(): void {
     const { width, height } = this.layout
-    const gradient = this.ctx.createLinearGradient(0, 0, 0, height)
-    gradient.addColorStop(0, GAME_CONFIG.colors.bgTop)
-    gradient.addColorStop(1, GAME_CONFIG.colors.bgBottom)
-    this.ctx.fillStyle = gradient
+    if (!this.backgroundGradient || this.backgroundGradientHeight !== height) {
+      this.backgroundGradient = this.ctx.createLinearGradient(0, 0, 0, height)
+      this.backgroundGradient.addColorStop(0, GAME_CONFIG.colors.bgTop)
+      this.backgroundGradient.addColorStop(1, GAME_CONFIG.colors.bgBottom)
+      this.backgroundGradientHeight = height
+    }
+    this.ctx.fillStyle = this.backgroundGradient
     this.ctx.fillRect(0, 0, width, height)
 
     this.ctx.save()
@@ -1986,6 +2064,7 @@ export class RaceCarGame {
   }
 
   private drawStageGoalLine(): void {
+    if (this.isEndlessRun()) return
     if (this.mode !== 'playing' && this.mode !== 'stageComplete') return
     if (this.run.stageIndex >= GAME_CONFIG.stageDistances.length) return
 
@@ -2014,9 +2093,10 @@ export class RaceCarGame {
 
   private drawVehicles(): void {
     for (const vehicle of this.vehicles) {
-      const rect = this.vehicleVisualRect(vehicle)
-      if (rect.y > this.layout.height || rect.y + rect.height < -40) continue
-      this.drawNpcCar(this.snapPx(rect.x), this.snapPx(rect.y), rect.width, rect.height, vehicle.color)
+      const y = this.vehicleScreenY(vehicle) - vehicle.height / 2
+      if (y > this.layout.height || y + vehicle.height < -40) continue
+      const x = vehicle.x - vehicle.width / 2
+      this.drawNpcCar(this.snapPx(x), this.snapPx(y), vehicle.width, vehicle.height, vehicle.color)
     }
   }
 
@@ -2048,7 +2128,7 @@ export class RaceCarGame {
       this.currentCarColor().hex,
       true,
       jumpLift,
-      this.currentVehicleBrand().badgeText,
+      this.currentVehicleBrand(),
     )
     this.ctx.restore()
   }
@@ -2061,7 +2141,56 @@ export class RaceCarGame {
     height: number,
     color: string,
   ): void {
-    const ctx = this.ctx
+    const sprite = this.npcCarSprite(color, width, height)
+    if (sprite) {
+      this.ctx.drawImage(
+        sprite.canvas as unknown as CanvasImageSource,
+        x - sprite.padding,
+        y - sprite.padding,
+        sprite.logicalWidth,
+        sprite.logicalHeight,
+      )
+      return
+    }
+
+    this.drawNpcCarShape(this.ctx, x, y, width, height, color)
+  }
+
+  private npcCarSprite(color: string, width: number, height: number): NpcCarSprite | null {
+    if (typeof wx === 'undefined' || !wx.createCanvas) return null
+
+    const dpr = this.layout.dpr || 1
+    const roundedWidth = Math.round(width * dpr)
+    const roundedHeight = Math.round(height * dpr)
+    const key = `${color}:${roundedWidth}x${roundedHeight}@${dpr}`
+    const cached = this.npcCarSpriteCache.get(key)
+    if (cached) return cached
+
+    const padding = Math.ceil(Math.max(width * 0.28, 12))
+    const logicalWidth = Math.ceil(width + padding * 2)
+    const logicalHeight = Math.ceil(height + padding * 2)
+    const canvas = wx.createCanvas()
+    canvas.width = Math.ceil(logicalWidth * dpr)
+    canvas.height = Math.ceil(logicalHeight * dpr)
+
+    const ctx = canvas.getContext('2d')
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    ctx.clearRect(0, 0, logicalWidth, logicalHeight)
+    this.drawNpcCarShape(ctx, padding, padding, width, height, color)
+
+    const sprite = { canvas, logicalWidth, logicalHeight, padding }
+    this.npcCarSpriteCache.set(key, sprite)
+    return sprite
+  }
+
+  private drawNpcCarShape(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    color: string,
+  ): void {
     ctx.save()
     ctx.shadowColor = 'rgba(0, 0, 0, 0.34)'
     ctx.shadowBlur = 7
@@ -2077,15 +2206,15 @@ export class RaceCarGame {
     const tireW = Math.max(3, width * 0.18)
     const tireH = Math.max(8, height * 0.18)
     ctx.fillStyle = 'rgba(3, 7, 12, 0.92)'
-    this.roundRect(x - tireW * 0.42, y + height * 0.18, tireW, tireH, tireW * 0.32); ctx.fill()
-    this.roundRect(x + width - tireW * 0.58, y + height * 0.18, tireW, tireH, tireW * 0.32); ctx.fill()
-    this.roundRect(x - tireW * 0.42, y + height * 0.66, tireW, tireH, tireW * 0.32); ctx.fill()
-    this.roundRect(x + width - tireW * 0.58, y + height * 0.66, tireW, tireH, tireW * 0.32); ctx.fill()
+    this.roundRectOn(ctx, x - tireW * 0.42, y + height * 0.18, tireW, tireH, tireW * 0.32); ctx.fill()
+    this.roundRectOn(ctx, x + width - tireW * 0.58, y + height * 0.18, tireW, tireH, tireW * 0.32); ctx.fill()
+    this.roundRectOn(ctx, x - tireW * 0.42, y + height * 0.66, tireW, tireH, tireW * 0.32); ctx.fill()
+    this.roundRectOn(ctx, x + width - tireW * 0.58, y + height * 0.66, tireW, tireH, tireW * 0.32); ctx.fill()
     ctx.fillStyle = 'rgba(36, 44, 54, 0.95)'
-    this.roundRect(x - tireW * 0.18, y + height * 0.22, tireW * 0.34, tireH * 0.54, 1); ctx.fill()
-    this.roundRect(x + width - tireW * 0.16, y + height * 0.22, tireW * 0.34, tireH * 0.54, 1); ctx.fill()
-    this.roundRect(x - tireW * 0.18, y + height * 0.70, tireW * 0.34, tireH * 0.54, 1); ctx.fill()
-    this.roundRect(x + width - tireW * 0.16, y + height * 0.70, tireW * 0.34, tireH * 0.54, 1); ctx.fill()
+    this.roundRectOn(ctx, x - tireW * 0.18, y + height * 0.22, tireW * 0.34, tireH * 0.54, 1); ctx.fill()
+    this.roundRectOn(ctx, x + width - tireW * 0.16, y + height * 0.22, tireW * 0.34, tireH * 0.54, 1); ctx.fill()
+    this.roundRectOn(ctx, x - tireW * 0.18, y + height * 0.70, tireW * 0.34, tireH * 0.54, 1); ctx.fill()
+    this.roundRectOn(ctx, x + width - tireW * 0.16, y + height * 0.70, tireW * 0.34, tireH * 0.54, 1); ctx.fill()
 
     // Main body with a flatter nose and squared rear.
     ctx.shadowBlur = 4
@@ -2130,9 +2259,9 @@ export class RaceCarGame {
 
     // Front bumper and grille.
     ctx.fillStyle = 'rgba(12, 16, 22, 0.70)'
-    this.roundRect(x + width * 0.26, y + height * 0.045, width * 0.48, height * 0.04, 2); ctx.fill()
+    this.roundRectOn(ctx, x + width * 0.26, y + height * 0.045, width * 0.48, height * 0.04, 2); ctx.fill()
     ctx.fillStyle = 'rgba(210, 220, 230, 0.55)'
-    this.roundRect(x + width * 0.34, y + height * 0.055, width * 0.32, height * 0.014, 1); ctx.fill()
+    this.roundRectOn(ctx, x + width * 0.34, y + height * 0.055, width * 0.32, height * 0.014, 1); ctx.fill()
 
     // Hood panel.
     ctx.strokeStyle = 'rgba(9, 18, 31, 0.26)'
@@ -2146,8 +2275,8 @@ export class RaceCarGame {
     ctx.fillStyle = 'rgba(255, 245, 205, 0.96)'
     ctx.shadowColor = 'rgba(255, 243, 190, 0.58)'
     ctx.shadowBlur = 4
-    this.roundRect(x + width * 0.14, y + height * 0.085, width * 0.24, height * 0.055, 2); ctx.fill()
-    this.roundRect(x + width * 0.62, y + height * 0.085, width * 0.24, height * 0.055, 2); ctx.fill()
+    this.roundRectOn(ctx, x + width * 0.14, y + height * 0.085, width * 0.24, height * 0.055, 2); ctx.fill()
+    this.roundRectOn(ctx, x + width * 0.62, y + height * 0.085, width * 0.24, height * 0.055, 2); ctx.fill()
     ctx.shadowBlur = 0
 
     // Glass cabin: windshield, side windows, roof and rear window.
@@ -2161,10 +2290,10 @@ export class RaceCarGame {
     ctx.fill()
 
     ctx.fillStyle = 'rgba(11, 26, 43, 0.74)'
-    this.roundRect(x + width * 0.30, y + height * 0.41, width * 0.40, height * 0.18, Math.max(2, width * 0.08)); ctx.fill()
+    this.roundRectOn(ctx, x + width * 0.30, y + height * 0.41, width * 0.40, height * 0.18, Math.max(2, width * 0.08)); ctx.fill()
     ctx.fillStyle = 'rgba(5, 15, 27, 0.56)'
-    this.roundRect(x + width * 0.16, y + height * 0.43, width * 0.12, height * 0.19, 2); ctx.fill()
-    this.roundRect(x + width * 0.72, y + height * 0.43, width * 0.12, height * 0.19, 2); ctx.fill()
+    this.roundRectOn(ctx, x + width * 0.16, y + height * 0.43, width * 0.12, height * 0.19, 2); ctx.fill()
+    this.roundRectOn(ctx, x + width * 0.72, y + height * 0.43, width * 0.12, height * 0.19, 2); ctx.fill()
 
     ctx.fillStyle = 'rgba(8, 20, 36, 0.58)'
     ctx.beginPath()
@@ -2186,21 +2315,21 @@ export class RaceCarGame {
 
     // Mirrors.
     ctx.fillStyle = 'rgba(9, 18, 31, 0.72)'
-    this.roundRect(x - width * 0.04, y + height * 0.32, width * 0.12, height * 0.055, 2); ctx.fill()
-    this.roundRect(x + width * 0.92, y + height * 0.32, width * 0.12, height * 0.055, 2); ctx.fill()
+    this.roundRectOn(ctx, x - width * 0.04, y + height * 0.32, width * 0.12, height * 0.055, 2); ctx.fill()
+    this.roundRectOn(ctx, x + width * 0.92, y + height * 0.32, width * 0.12, height * 0.055, 2); ctx.fill()
 
     // Rear bumper and tail lights.
     ctx.fillStyle = 'rgba(10, 14, 20, 0.58)'
-    this.roundRect(x + width * 0.24, y + height * 0.935, width * 0.52, height * 0.035, 2); ctx.fill()
+    this.roundRectOn(ctx, x + width * 0.24, y + height * 0.935, width * 0.52, height * 0.035, 2); ctx.fill()
     ctx.fillStyle = 'rgba(228, 32, 32, 0.96)'
     ctx.shadowColor = 'rgba(228, 32, 32, 0.68)'
     ctx.shadowBlur = 3
-    this.roundRect(x + width * 0.15, y + height * 0.905, width * 0.14, height * 0.04, 2); ctx.fill()
-    this.roundRect(x + width * 0.71, y + height * 0.905, width * 0.14, height * 0.04, 2); ctx.fill()
+    this.roundRectOn(ctx, x + width * 0.15, y + height * 0.905, width * 0.14, height * 0.04, 2); ctx.fill()
+    this.roundRectOn(ctx, x + width * 0.71, y + height * 0.905, width * 0.14, height * 0.04, 2); ctx.fill()
     ctx.shadowBlur = 0
     ctx.fillStyle = 'rgba(255, 120, 86, 0.74)'
-    this.roundRect(x + width * 0.17, y + height * 0.916, width * 0.10, height * 0.015, 1); ctx.fill()
-    this.roundRect(x + width * 0.73, y + height * 0.916, width * 0.10, height * 0.015, 1); ctx.fill()
+    this.roundRectOn(ctx, x + width * 0.17, y + height * 0.916, width * 0.10, height * 0.015, 1); ctx.fill()
+    this.roundRectOn(ctx, x + width * 0.73, y + height * 0.916, width * 0.10, height * 0.015, 1); ctx.fill()
 
     ctx.restore()
   }
@@ -2213,12 +2342,14 @@ export class RaceCarGame {
     color: string,
     isPlayer: boolean,
     lift: number,
-    badgeText = '',
+    brand: VehicleBrand,
   ): void {
     const ctx = this.ctx
+    const vs = brand.visualStyle
     ctx.save()
-    ctx.shadowColor = isPlayer ? 'rgba(39, 245, 209, 0.48)' : 'rgba(0, 0, 0, 0.36)'
-    ctx.shadowBlur = isPlayer ? 18 : 8
+    const glowBase = vs.glowColor ?? (isPlayer ? 'rgba(39, 245, 209, 0.48)' : 'rgba(0, 0, 0, 0.36)')
+    ctx.shadowColor = glowBase
+    ctx.shadowBlur = isPlayer ? 10 + vs.gloss * 16 : 8
     ctx.shadowOffsetY = isPlayer ? 10 + lift * 0.18 : 8
 
     // --- Ground shadow ---
@@ -2246,35 +2377,10 @@ export class RaceCarGame {
     ctx.beginPath(); ctx.ellipse(x + width + archW * archOffset, y + height * 0.70, archW, archH, 0, 0, Math.PI * 2); ctx.fill()
 
     // --- Main body: pointed front, tapered rear ---
-    ctx.shadowBlur = isPlayer ? 12 : 4
+    ctx.shadowBlur = isPlayer ? 10 + vs.gloss * 8 : 4
     ctx.shadowOffsetY = 2
     ctx.fillStyle = color
-    ctx.beginPath()
-    // Front tip (nose)
-    ctx.moveTo(x + width * 0.5, y)
-    // Right front curve
-    ctx.bezierCurveTo(
-      x + width * 0.82, y + height * 0.02,
-      x + width * 0.95, y + height * 0.18,
-      x + width * 0.92, y + height * 0.34,
-    )
-    // Right side straight-ish
-    ctx.lineTo(x + width * 0.82, y + height * 0.70)
-    // Rear-right corner
-    ctx.quadraticCurveTo(x + width * 0.80, y + height * 0.94, x + width * 0.68, y + height * 0.96)
-    // Rear edge
-    ctx.lineTo(x + width * 0.32, y + height * 0.96)
-    // Rear-left corner
-    ctx.quadraticCurveTo(x + width * 0.20, y + height * 0.94, x + width * 0.18, y + height * 0.70)
-    // Left side straight-ish
-    ctx.lineTo(x + width * 0.08, y + height * 0.34)
-    // Left front curve back to nose
-    ctx.bezierCurveTo(
-      x + width * 0.05, y + height * 0.18,
-      x + width * 0.18, y + height * 0.02,
-      x + width * 0.5, y,
-    )
-    ctx.closePath()
+    this.drawCarBodyPath(ctx, x, y, width, height, vs.bodyShape)
     ctx.fill()
 
     // --- Body edge highlight / contour line ---
@@ -2283,15 +2389,34 @@ export class RaceCarGame {
     ctx.stroke()
 
     // --- Center accent racing stripe ---
-    ctx.shadowBlur = 0
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.22)'
-    ctx.beginPath()
-    ctx.moveTo(x + width * 0.45, y + height * 0.30)
-    ctx.lineTo(x + width * 0.55, y + height * 0.30)
-    ctx.lineTo(x + width * 0.54, y + height * 0.80)
-    ctx.lineTo(x + width * 0.46, y + height * 0.80)
-    ctx.closePath()
-    ctx.fill()
+    // Racing stripes (tier-dependent count).
+    if (vs.racingStripes > 0) {
+      ctx.shadowBlur = 0
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.22)'
+      const stripeW = width * 0.05
+      const gap = vs.racingStripes >= 2 ? width * 0.04 : 0
+      const center = x + width * 0.5
+      for (let i = 0; i < vs.racingStripes; i++) {
+        const sx = center - gap / 2 - stripeW + i * (stripeW + gap)
+        ctx.beginPath()
+        ctx.moveTo(sx, y + height * 0.30)
+        ctx.lineTo(sx + stripeW, y + height * 0.30)
+        ctx.lineTo(sx + stripeW * 0.95, y + height * 0.80)
+        ctx.lineTo(sx - stripeW * 0.05, y + height * 0.80)
+        ctx.closePath()
+        ctx.fill()
+      }
+    } else {
+      ctx.shadowBlur = 0
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.22)'
+      ctx.beginPath()
+      ctx.moveTo(x + width * 0.45, y + height * 0.30)
+      ctx.lineTo(x + width * 0.55, y + height * 0.30)
+      ctx.lineTo(x + width * 0.54, y + height * 0.80)
+      ctx.lineTo(x + width * 0.46, y + height * 0.80)
+      ctx.closePath()
+      ctx.fill()
+    }
 
     // --- Windshield / front window ---
     ctx.fillStyle = isPlayer ? 'rgba(8, 20, 36, 0.78)' : 'rgba(8, 20, 36, 0.58)'
@@ -2352,7 +2477,7 @@ export class RaceCarGame {
     this.roundRect(x + width * 0.735, y + height * 0.921, width * 0.10, height * 0.014, 1); ctx.fill()
 
     // --- Badge text (player only) ---
-    if (isPlayer && badgeText) {
+    if (isPlayer && brand.badgeText) {
       ctx.fillStyle = 'rgba(6, 17, 31, 0.74)'
       this.roundRect(x + width * 0.16, y + height * 0.50, width * 0.68, height * 0.10, 4)
       ctx.fill()
@@ -2360,10 +2485,238 @@ export class RaceCarGame {
       ctx.font = `900 ${Math.max(8, Math.min(11, width * 0.22))}px "Trebuchet MS", "Noto Sans SC", sans-serif`
       ctx.textAlign = 'center'
       ctx.textBaseline = 'middle'
-      ctx.fillText(badgeText, x + width / 2, y + height * 0.55)
+      ctx.fillText(brand.badgeText, x + width / 2, y + height * 0.55)
       ctx.textBaseline = 'alphabetic'
     }
+    this.drawCarExtras(x, y, width, height, color, isPlayer, brand)
     ctx.restore()
+  }
+
+  /** Draws the car body silhouette based on shape tier. */
+  private drawCarBodyPath(
+    ctx: CanvasRenderingContext2D,
+    x: number, y: number, width: number, height: number,
+    shape: string,
+  ): void {
+    ctx.beginPath()
+    switch (shape) {
+      case 'box': {
+        const nx = width * 0.18
+        ctx.moveTo(x + nx, y + height * 0.04)
+        ctx.lineTo(x + width - nx, y + height * 0.04)
+        ctx.lineTo(x + width * 0.92, y + height * 0.12)
+        ctx.lineTo(x + width * 0.92, y + height * 0.88)
+        ctx.quadraticCurveTo(x + width * 0.90, y + height * 0.96, x + width * 0.78, y + height * 0.96)
+        ctx.lineTo(x + width * 0.22, y + height * 0.96)
+        ctx.quadraticCurveTo(x + width * 0.10, y + height * 0.96, x + width * 0.08, y + height * 0.88)
+        ctx.lineTo(x + width * 0.08, y + height * 0.12)
+        ctx.closePath()
+        break
+      }
+      case 'sedan': {
+        ctx.moveTo(x + width * 0.5, y)
+        ctx.bezierCurveTo(
+          x + width * 0.78, y + height * 0.02,
+          x + width * 0.92, y + height * 0.16,
+          x + width * 0.88, y + height * 0.32,
+        )
+        ctx.lineTo(x + width * 0.80, y + height * 0.72)
+        ctx.quadraticCurveTo(x + width * 0.78, y + height * 0.94, x + width * 0.66, y + height * 0.96)
+        ctx.lineTo(x + width * 0.34, y + height * 0.96)
+        ctx.quadraticCurveTo(x + width * 0.22, y + height * 0.94, x + width * 0.20, y + height * 0.72)
+        ctx.lineTo(x + width * 0.12, y + height * 0.32)
+        ctx.bezierCurveTo(
+          x + width * 0.08, y + height * 0.16,
+          x + width * 0.22, y + height * 0.02,
+          x + width * 0.5, y,
+        )
+        ctx.closePath()
+        break
+      }
+      case 'sport': {
+        ctx.moveTo(x + width * 0.5, y)
+        ctx.bezierCurveTo(
+          x + width * 0.85, y + height * 0.03,
+          x + width * 0.97, y + height * 0.20,
+          x + width * 0.94, y + height * 0.36,
+        )
+        ctx.lineTo(x + width * 0.86, y + height * 0.68)
+        ctx.quadraticCurveTo(x + width * 0.84, y + height * 0.92, x + width * 0.70, y + height * 0.96)
+        ctx.lineTo(x + width * 0.30, y + height * 0.96)
+        ctx.quadraticCurveTo(x + width * 0.16, y + height * 0.92, x + width * 0.14, y + height * 0.68)
+        ctx.lineTo(x + width * 0.06, y + height * 0.36)
+        ctx.bezierCurveTo(
+          x + width * 0.03, y + height * 0.20,
+          x + width * 0.15, y + height * 0.03,
+          x + width * 0.5, y,
+        )
+        ctx.closePath()
+        break
+      }
+      case 'super': {
+        ctx.moveTo(x + width * 0.5, y)
+        ctx.bezierCurveTo(
+          x + width * 0.88, y + height * 0.04,
+          x + width * 0.98, y + height * 0.22,
+          x + width * 0.95, y + height * 0.38,
+        )
+        ctx.lineTo(x + width * 0.88, y + height * 0.64)
+        ctx.quadraticCurveTo(x + width * 0.86, y + height * 0.88, x + width * 0.72, y + height * 0.96)
+        ctx.lineTo(x + width * 0.28, y + height * 0.96)
+        ctx.quadraticCurveTo(x + width * 0.14, y + height * 0.88, x + width * 0.12, y + height * 0.64)
+        ctx.lineTo(x + width * 0.05, y + height * 0.38)
+        ctx.bezierCurveTo(
+          x + width * 0.02, y + height * 0.22,
+          x + width * 0.12, y + height * 0.04,
+          x + width * 0.5, y,
+        )
+        ctx.closePath()
+        break
+      }
+      case 'hyper': {
+        ctx.moveTo(x + width * 0.5, y)
+        ctx.bezierCurveTo(
+          x + width * 0.90, y + height * 0.05,
+          x + width * 0.98, y + height * 0.24,
+          x + width * 0.95, y + height * 0.40,
+        )
+        ctx.lineTo(x + width * 0.90, y + height * 0.60)
+        ctx.quadraticCurveTo(x + width * 0.88, y + height * 0.86, x + width * 0.74, y + height * 0.96)
+        ctx.lineTo(x + width * 0.26, y + height * 0.96)
+        ctx.quadraticCurveTo(x + width * 0.12, y + height * 0.86, x + width * 0.10, y + height * 0.60)
+        ctx.lineTo(x + width * 0.05, y + height * 0.40)
+        ctx.bezierCurveTo(
+          x + width * 0.02, y + height * 0.24,
+          x + width * 0.10, y + height * 0.05,
+          x + width * 0.5, y,
+        )
+        ctx.closePath()
+        break
+      }
+    }
+  }
+
+  /** Tier-specific decorations: spoiler, light bar, trim, hood scoop, underglow, neon. */
+  private drawCarExtras(
+    x: number, y: number, width: number, height: number,
+    color: string, isPlayer: boolean, brand: VehicleBrand,
+  ): void {
+    const ctx = this.ctx
+    const vs = brand.visualStyle
+
+    // --- Underglow (premium tiers) ---
+    if (vs.underglow && vs.glowColor) {
+      ctx.save()
+      ctx.globalAlpha = 0.32
+      ctx.fillStyle = vs.glowColor
+      ctx.shadowColor = vs.glowColor
+      ctx.shadowBlur = 18
+      ctx.beginPath()
+      ctx.ellipse(x + width / 2, y + height + 6, width * 0.55, 6, 0, 0, Math.PI * 2)
+      ctx.fill()
+      ctx.restore()
+    }
+
+    // --- Spoiler (sport+) ---
+    if (vs.spoiler) {
+      const spoilerW = width * 0.72
+      const spoilerH = Math.max(2, height * 0.035)
+      const sx = x + (width - spoilerW) / 2
+      const sy = y + height * 0.94
+      ctx.fillStyle = vs.trimLevel >= 2 ? 'rgba(20, 24, 30, 0.92)' : 'rgba(40, 48, 58, 0.88)'
+      this.roundRect(sx, sy, spoilerW, spoilerH, spoilerH * 0.4)
+      ctx.fill()
+      // Spoiler stands
+      const standW = Math.max(1.5, width * 0.03)
+      const standH = Math.max(3, height * 0.05)
+      ctx.fillStyle = vs.trimLevel >= 2 ? 'rgba(160, 170, 180, 0.7)' : 'rgba(80, 90, 100, 0.6)'
+      ctx.fillRect(sx + spoilerW * 0.2, sy + spoilerH, standW, standH)
+      ctx.fillRect(sx + spoilerW * 0.78, sy + spoilerH, standW, standH)
+      // Lip on top of spoiler for high tiers
+      if (vs.trimLevel >= 3) {
+        ctx.fillStyle = 'rgba(255, 217, 94, 0.6)'
+        this.roundRect(sx + spoilerW * 0.1, sy - 1, spoilerW * 0.8, 1.5, 1)
+        ctx.fill()
+      }
+    }
+
+    // --- Hood scoop (sport+ with scoop) ---
+    if (vs.hoodScoop) {
+      const scoopW = width * 0.12
+      const scoopH = height * 0.08
+      const sx = x + (width - scoopW) / 2
+      const sy = y + height * 0.18
+      ctx.fillStyle = 'rgba(8, 12, 18, 0.6)'
+      this.roundRect(sx, sy, scoopW, scoopH, 2)
+      ctx.fill()
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.4)'
+      ctx.fillRect(sx + scoopW * 0.3, sy + scoopH * 0.3, scoopW * 0.4, scoopH * 0.4)
+    }
+
+    // --- LED light bar across rear (premium tiers) ---
+    if (vs.lightBar && vs.glowColor) {
+      ctx.save()
+      ctx.shadowColor = vs.glowColor
+      ctx.shadowBlur = 6
+      ctx.fillStyle = vs.glowColor
+      this.roundRect(x + width * 0.18, y + height * 0.92, width * 0.64, height * 0.018, 2)
+      ctx.fill()
+      ctx.restore()
+    }
+
+    // --- Trim accents (chrome / carbon / gold) ---
+    if (vs.trimLevel >= 1) {
+      const trimColor = vs.trimLevel === 3
+        ? 'rgba(255, 217, 94, 0.55)'
+        : vs.trimLevel === 2
+          ? 'rgba(30, 36, 44, 0.7)'
+          : 'rgba(220, 230, 240, 0.45)'
+      // Side character line
+      ctx.strokeStyle = trimColor
+      ctx.lineWidth = Math.max(1, width * 0.018)
+      ctx.beginPath()
+      ctx.moveTo(x + width * 0.08, y + height * 0.46)
+      ctx.lineTo(x + width * 0.92, y + height * 0.46)
+      ctx.stroke()
+      ctx.beginPath()
+      ctx.moveTo(x + width * 0.08, y + height * 0.52)
+      ctx.lineTo(x + width * 0.92, y + height * 0.52)
+      ctx.stroke()
+    }
+
+    // --- Neon accent glow on body sides (top tiers) ---
+    if (vs.neonAccent && vs.glowColor) {
+      ctx.save()
+      ctx.globalAlpha = 0.5
+      ctx.strokeStyle = vs.glowColor
+      ctx.shadowColor = vs.glowColor
+      ctx.shadowBlur = 8
+      ctx.lineWidth = Math.max(1, width * 0.02)
+      ctx.beginPath()
+      ctx.moveTo(x + width * 0.06, y + height * 0.35)
+      ctx.lineTo(x + width * 0.06, y + height * 0.68)
+      ctx.stroke()
+      ctx.beginPath()
+      ctx.moveTo(x + width * 0.94, y + height * 0.35)
+      ctx.lineTo(x + width * 0.94, y + height * 0.68)
+      ctx.stroke()
+      ctx.restore()
+    }
+
+    // --- Gloss highlight overlay (higher tiers get more shine) ---
+    if (vs.gloss > 0.4) {
+      ctx.save()
+      ctx.globalAlpha = (vs.gloss - 0.4) * 0.5
+      const grad = ctx.createLinearGradient(x, y, x + width, y + height)
+      grad.addColorStop(0, 'rgba(255, 255, 255, 0.28)')
+      grad.addColorStop(0.4, 'rgba(255, 255, 255, 0.04)')
+      grad.addColorStop(0.6, 'rgba(255, 255, 255, 0.04)')
+      grad.addColorStop(1, 'rgba(255, 255, 255, 0.18)')
+      ctx.fillStyle = grad
+      this.drawCarBodyPath(ctx, x, y, width, height, vs.bodyShape)
+      ctx.fill()
+      ctx.restore()
+    }
   }
 
   private drawHud(): void {
@@ -2398,9 +2751,17 @@ export class RaceCarGame {
     this.ctx.fillStyle = GAME_CONFIG.colors.textMain
     this.ctx.font = '700 18px "Trebuchet MS", sans-serif'
     this.ctx.textAlign = 'center'
-    this.ctx.fillText(formatTime(GAME_CONFIG.maxRunMs - this.run.elapsedMs), centerX, hudTop + 22)
+    this.ctx.fillText(
+      this.isEndlessRun()
+        ? formatDistance(this.run.totalDistance)
+        : formatTime(GAME_CONFIG.maxRunMs - this.run.elapsedMs),
+      centerX,
+      hudTop + 22,
+    )
 
-    const progress = this.run.stageDistance / GAME_CONFIG.stageDistances[this.run.stageIndex]
+    const progress = this.isEndlessRun()
+      ? (this.run.totalDistance % GAME_CONFIG.stageDistances[0]) / GAME_CONFIG.stageDistances[0]
+      : this.run.stageDistance / GAME_CONFIG.stageDistances[this.run.stageIndex]
     const barX = centerX - panelWidth / 2 + 14
     const barY = hudTop + 34
     const barW = panelWidth - 28
@@ -2414,7 +2775,9 @@ export class RaceCarGame {
     this.ctx.fillStyle = GAME_CONFIG.colors.textSub
     this.ctx.font = '600 12px "Noto Sans SC", sans-serif'
     this.ctx.fillText(
-      `${this.run.stageIndex + 1}/3 ${this.currentStageDifficulty().name}  ·  速 ${Math.round(this.currentPlayerSpeed())}  ·  ${this.currentVehicleBrand().abilityIcon}${this.player.abilityCharges}`,
+      this.isEndlessRun()
+        ? `无尽 · ${formatTime(this.run.elapsedMs)} · 速 ${Math.round(this.currentPlayerSpeed())} · ${this.currentVehicleBrand().abilityIcon}${this.player.abilityCharges}`
+        : `${this.run.stageIndex + 1}/3 ${this.currentStageDifficulty().name}  ·  速 ${Math.round(this.currentPlayerSpeed())}  ·  ${this.currentVehicleBrand().abilityIcon}${this.player.abilityCharges}`,
       centerX,
       hudTop + 53,
     )
@@ -2472,9 +2835,10 @@ export class RaceCarGame {
       y: row1,
       width: middleWidth,
       height: buttonHeight * 2 + 12,
-      label: `${abilityBrand.abilityIcon} ${abilityBrand.abilityName}\n${this.player.abilityCharges}`,
+      label: `${abilityBrand.abilityName}\n${this.player.abilityCharges}`,
       variant: 'gold',
       disabled: abilityDisabled,
+      payload: abilityBrand.ability,
     })
     this.drawButton({
       id: 'boost',
@@ -2561,7 +2925,7 @@ export class RaceCarGame {
     this.ctx.fillText('竞速小汽车', width / 2, safeTop + 76)
     this.ctx.fillStyle = GAME_CONFIG.colors.textSub
     this.ctx.font = '600 15px "Noto Sans SC", sans-serif'
-    this.ctx.fillText('3 万米三段冲刺，240 秒抵达终点', width / 2, safeTop + 104)
+    this.ctx.fillText('竞速比用时，无尽比路程', width / 2, safeTop + 104)
 
     const cardW = Math.min(width - 42, 320)
     const cardX = (width - cardW) / 2
@@ -2574,23 +2938,47 @@ export class RaceCarGame {
 
     this.ctx.fillStyle = GAME_CONFIG.colors.textSub
     this.ctx.font = '600 13px "Noto Sans SC", sans-serif'
-    this.ctx.fillText('最佳成绩', width / 2, cardY + 34)
+    this.ctx.fillText('最佳成绩', width / 2, cardY + 30)
     this.ctx.fillStyle = GAME_CONFIG.colors.skill
-    this.ctx.font = '900 30px "Trebuchet MS", sans-serif'
-    this.ctx.fillText(this.bestScore?.finished ? formatResultTime(this.bestScore.bestTimeMs) : '--', width / 2, cardY + 76)
+    this.ctx.font = '900 23px "Trebuchet MS", sans-serif'
+    this.ctx.fillText(
+      `竞速 ${this.bestScore?.finished ? formatResultTime(this.bestScore.bestTimeMs) : '--'}`,
+      width / 2,
+      cardY + 66,
+    )
     this.ctx.fillStyle = GAME_CONFIG.colors.textSub
     this.ctx.font = '600 12px "Noto Sans SC", sans-serif'
-    this.ctx.fillText('阶段目标：10000m / 10000m / 10000m', width / 2, cardY + 106)
+    this.ctx.fillText(
+      `无尽 ${this.bestEndlessScore?.bestDistance ? formatDistance(this.bestEndlessScore.bestDistance) : '--'}`,
+      width / 2,
+      cardY + 98,
+    )
 
-    const buttonY = height - this.layout.safeBottom - 202
+    const buttonY = height - this.layout.safeBottom - 222
+    const startGap = 10
+    const startW = (width - 68 - startGap) / 2
+    this.ctx.fillStyle = GAME_CONFIG.colors.textSub
+    this.ctx.font = '800 13px "Noto Sans SC", sans-serif'
+    this.ctx.fillText('选择游戏模式', width / 2, buttonY - 14)
     this.drawButton({
       id: 'start',
       x: 34,
       y: buttonY,
-      width: width - 68,
+      width: startW,
       height: 62,
-      label: '开始竞速',
+      label: '竞速模式\n比用时',
       variant: 'success',
+      payload: 'race',
+    })
+    this.drawButton({
+      id: 'start',
+      x: 34 + startW + startGap,
+      y: buttonY,
+      width: startW,
+      height: 62,
+      label: '无尽模式\n比路程',
+      variant: 'gold',
+      payload: 'endless',
     })
     const smallGap = 8
     const smallW = (width - 68 - smallGap * 2) / 3
@@ -2600,7 +2988,7 @@ export class RaceCarGame {
       y: buttonY + 76,
       width: smallW,
       height: 54,
-      label: '群排行',
+      label: '好友榜',
       variant: 'ghost',
     })
     this.drawButton({
@@ -2649,8 +3037,15 @@ export class RaceCarGame {
       disabled: !this.profile.canCheckInToday,
     })
 
-    const vehicle = this.currentVehicleBrand()
+    const vehicle = GAME_CONFIG.vehicleBrands.find((item) => item.id === this.previewVehicleId) ?? this.currentVehicleBrand()
     const color = this.currentCarColor()
+    const owned = this.profile.ownedVehicleIds.includes(vehicle.id)
+    const equipped = this.profile.equippedVehicleId === vehicle.id
+    const previous = GAME_CONFIG.vehicleBrands.find((item) => item.tier === vehicle.tier - 1)
+    const lockedByTier = previous ? !this.profile.ownedVehicleIds.includes(previous.id) : false
+    const unlockText = vehicle.unlockCost > 0 ? `${vehicle.unlockCost}金币` : '免费'
+    const vehicleState = equipped ? '已装备' : owned ? '已拥有' : lockedByTier ? '需上一层' : '可兑换'
+    const topSpeed = Math.round(GAME_CONFIG.stageDifficulty[GAME_CONFIG.stageDifficulty.length - 1].maxBoostSpeed * vehicle.speedMultiplier)
     const previewX = 22
     const previewY = safeTop + 94
     const previewW = width - 44
@@ -2663,7 +3058,7 @@ export class RaceCarGame {
 
     this.ctx.save()
     this.ctx.translate(previewX + 58, previewY + 26)
-    this.drawCar(0, 0, 48, 78, color.hex, true, 0, vehicle.badgeText)
+    this.drawCar(0, 0, 48, 78, color.hex, true, 0, vehicle)
     this.ctx.restore()
 
     this.ctx.textAlign = 'left'
@@ -2672,12 +3067,24 @@ export class RaceCarGame {
     this.ctx.fillText(vehicle.name, previewX + 126, previewY + 42)
     this.ctx.fillStyle = GAME_CONFIG.colors.textSub
     this.ctx.font = '700 13px "Noto Sans SC", sans-serif'
-    this.ctx.fillText(`层级 ${vehicle.tier}/10  ·  ${vehicle.abilityIcon} ${vehicle.abilityName}`, previewX + 126, previewY + 68)
-    this.ctx.fillText(`颜色：${color.name}  ·  连签 ${this.profile.checkInStreak} 天`, previewX + 126, previewY + 92)
-    if (this.profileLoading) {
-      this.ctx.fillStyle = GAME_CONFIG.colors.textSub
-      this.ctx.fillText('正在同步云端档案...', previewX + 126, previewY + 112)
-    }
+    this.ctx.fillText(`层级 ${vehicle.tier}/${GAME_CONFIG.vehicleBrands.length}  ·  极速 ${topSpeed}`, previewX + 126, previewY + 68)
+    this.drawAbilityIconBadge(vehicle.ability, previewX + 134, previewY + 88, 24)
+    this.ctx.fillStyle = GAME_CONFIG.colors.textSub
+    this.ctx.font = '700 13px "Noto Sans SC", sans-serif'
+    this.ctx.textAlign = 'left'
+    this.ctx.fillText(
+      this.fitText(`${vehicle.abilityName} · ${vehicle.abilityDesc}`, previewW - 158),
+      previewX + 150,
+      previewY + 92,
+    )
+    this.ctx.fillText(
+      this.fitText(
+        this.profileLoading ? '正在同步云端档案...' : `${vehicleState} · 解锁 ${unlockText} · ${color.name}`,
+        previewW - 134,
+      ),
+      previewX + 126,
+      previewY + 116,
+    )
 
     this.drawColorPicker(safeTop + 238)
     this.drawVehicleGarage(safeTop + 304)
@@ -2743,6 +3150,7 @@ export class RaceCarGame {
       const cardY = y + row * (cardH + gap)
       const owned = this.profile.ownedVehicleIds.includes(vehicle.id)
       const equipped = this.profile.equippedVehicleId === vehicle.id
+      const previewing = (this.previewVehicleId ?? this.profile.equippedVehicleId) === vehicle.id
       const previous = GAME_CONFIG.vehicleBrands.find((item) => item.tier === vehicle.tier - 1)
       const lockedByTier = previous ? !this.profile.ownedVehicleIds.includes(previous.id) : false
 
@@ -2763,24 +3171,42 @@ export class RaceCarGame {
           : 'rgba(255, 255, 255, 0.07)'
       this.roundRect(x, cardY, cardW, cardH, 8)
       this.ctx.fill()
-      this.ctx.strokeStyle = equipped ? 'rgba(255, 217, 94, 0.72)' : GAME_CONFIG.colors.panelBorder
+      this.ctx.strokeStyle = equipped
+        ? 'rgba(255, 217, 94, 0.72)'
+        : previewing
+          ? 'rgba(78, 197, 255, 0.62)'
+          : GAME_CONFIG.colors.panelBorder
+      this.ctx.lineWidth = previewing || equipped ? 2 : 1
       this.ctx.stroke()
+      this.ctx.lineWidth = 1
 
       this.ctx.fillStyle = GAME_CONFIG.colors.textMain
       this.ctx.font = '900 14px "Noto Sans SC", sans-serif'
       this.ctx.textAlign = 'left'
-      this.ctx.fillText(vehicle.name, x + 10, cardY + 20)
+      this.drawAbilityIconBadge(vehicle.ability, x + 19, cardY + 20, 22)
+      this.ctx.fillStyle = GAME_CONFIG.colors.textMain
+      this.ctx.font = '900 14px "Noto Sans SC", sans-serif'
+      this.ctx.fillText(vehicle.name, x + 34, cardY + 20)
+
+      const priceText = vehicle.unlockCost > 0 ? `${vehicle.unlockCost}金币` : '免费'
+      this.ctx.fillStyle = owned ? GAME_CONFIG.colors.textSub : GAME_CONFIG.colors.skill
+      this.ctx.font = '800 11px "Noto Sans SC", sans-serif'
+      this.ctx.textAlign = 'right'
+      this.ctx.fillText(priceText, x + cardW - 10, cardY + 20)
 
       const status = equipped
-        ? '已装备'
-        : owned
-          ? '使用'
-          : lockedByTier
-            ? '需上一层'
-            : `${vehicle.unlockCost}金币`
+          ? '已装备'
+          : owned
+            ? '使用'
+            : lockedByTier
+              ? '需上一层解锁'
+              : previewing
+                ? '再次点击兑换'
+                : '可兑换'
       this.ctx.fillStyle = equipped ? GAME_CONFIG.colors.skill : owned ? GAME_CONFIG.colors.success : GAME_CONFIG.colors.textSub
       this.ctx.font = '700 11px "Noto Sans SC", sans-serif'
-      this.ctx.fillText(`${vehicle.abilityIcon} +${Math.round((vehicle.speedMultiplier - 1) * 100)}% · ${status}`, x + 10, cardY + cardH - 12)
+      this.ctx.textAlign = 'left'
+      this.ctx.fillText(`+${Math.round((vehicle.speedMultiplier - 1) * 100)}% · ${status}`, x + 10, cardY + cardH - 12)
     })
   }
 
@@ -2868,8 +3294,9 @@ export class RaceCarGame {
       {
         title: '目标',
         items: [
-          '三段赛道共 30000 米，限时内抵达终点。',
-          '每完成一段都会进入更高难度，并补充当前车辆技能次数。',
+          '竞速模式为三段赛道共 30000 米，限时内抵达终点，比谁用时更少。',
+          '无尽模式不限制距离、不分阶段，比谁行驶路程更远。',
+          '竞速模式每完成一段都会进入更高难度，并补充当前车辆技能次数。',
         ],
       },
       {
@@ -2899,7 +3326,7 @@ export class RaceCarGame {
       {
         title: '车辆与金币',
         items: [
-          '完成比赛、每日签到和群排行奖励可获得金币。',
+          '完成比赛和每日签到可获得金币。',
           '金币逐级解锁车辆，高阶车辆速度更高且技能不同。',
           '已拥有车辆可在我的车辆中切换颜色和装备。',
         ],
@@ -3039,8 +3466,9 @@ export class RaceCarGame {
 
   private drawResultPanel(): void {
     const result = this.run.result
-    const finished = result === 'win'
-    const title = finished ? '冲线成功' : result === 'timeout' ? '时间到' : '本局结束'
+    const isEndless = this.isEndlessRun()
+    const finished = !isEndless && result === 'win'
+    const title = isEndless ? '无尽结束' : finished ? '冲线成功' : result === 'timeout' ? '时间到' : '本局结束'
     const elapsedMs = result === 'timeout' ? GAME_CONFIG.maxRunMs : this.run.elapsedMs
 
     const rewardLine = this.lastRunReward
@@ -3051,14 +3479,25 @@ export class RaceCarGame {
           : '本局暂无金币奖励'
       : '金币结算中...'
 
-    this.drawOverlayPanel(title, [
-      `用时 ${formatResultTime(elapsedMs)}`,
-      `最高阶段 ${this.run.highestStageReached}/3`,
-      `碰撞 ${this.player.crashCount}/${GAME_CONFIG.totalLives} 次`,
-      `复活使用 ${this.reviveUsedCount()}/${GAME_CONFIG.totalLives - 1} 次`,
-      rewardLine,
-      this.bestScore?.finished ? `最佳 ${formatResultTime(this.bestScore.bestTimeMs)}` : '还没有通关成绩',
-    ])
+    const lines = isEndless
+      ? [
+          `路程 ${formatDistance(this.run.totalDistance)}`,
+          `用时 ${formatResultTime(elapsedMs)}`,
+          `碰撞 ${this.player.crashCount}/${GAME_CONFIG.totalLives} 次`,
+          `复活使用 ${this.reviveUsedCount()}/${GAME_CONFIG.totalLives - 1} 次`,
+          rewardLine,
+          this.bestEndlessScore?.bestDistance ? `最远 ${formatDistance(this.bestEndlessScore.bestDistance)}` : '还没有无尽成绩',
+        ]
+      : [
+          `用时 ${formatResultTime(elapsedMs)}`,
+          `最高阶段 ${this.run.highestStageReached}/3`,
+          `碰撞 ${this.player.crashCount}/${GAME_CONFIG.totalLives} 次`,
+          `复活使用 ${this.reviveUsedCount()}/${GAME_CONFIG.totalLives - 1} 次`,
+          rewardLine,
+          this.bestScore?.finished ? `最佳 ${formatResultTime(this.bestScore.bestTimeMs)}` : '还没有通关成绩',
+        ]
+
+    this.drawOverlayPanel(title, lines)
 
     const y = this.layout.height / 2 + 92
     this.drawButton({
@@ -3086,7 +3525,7 @@ export class RaceCarGame {
       y: y + 70,
       width: smallW,
       height: 52,
-      label: '群排行',
+      label: '好友榜',
       variant: 'ghost',
     })
     this.drawButton({
@@ -3102,6 +3541,7 @@ export class RaceCarGame {
 
   private drawRankPanel(): void {
     const sharedCanvas = this.adapter.getSharedCanvas()
+    const title = this.rankRunMode === 'endless' ? '无尽好友排行榜' : '竞速好友排行榜'
     this.ctx.fillStyle = 'rgba(3, 9, 18, 0.76)'
     this.ctx.fillRect(0, 0, this.layout.width, this.layout.height)
 
@@ -3115,28 +3555,38 @@ export class RaceCarGame {
           this.ctx.restore()
         }
       } catch {
-        this.drawOverlayPanel('群排行榜', ['排行榜正在加载。'])
+        this.drawOverlayPanel(title, ['排行榜正在加载。'])
       }
     } else {
-      this.drawOverlayPanel('群排行榜', ['请从微信群分享卡片进入', '再查看群排行榜。'])
+      this.drawOverlayPanel(title, ['好友榜正在加载。'])
     }
 
+    const tabGap = 10
+    const tabWidth = (this.layout.width - 56 - tabGap) / 2
+    const tabY = this.layout.height - this.layout.safeBottom - 202
     this.drawButton({
-      id: 'claimGroupReward',
+      id: 'rankRace',
       x: 28,
-      y: this.layout.height - this.layout.safeBottom - 144,
-      width: this.layout.width - 56,
-      height: 48,
-      label: this.lastGroupReward?.accepted
-        ? `已领取 +${this.lastGroupReward.amount}`
-        : '领取群榜奖励',
-      variant: 'gold',
+      y: tabY,
+      width: tabWidth,
+      height: 44,
+      label: '竞速榜',
+      variant: this.rankRunMode === 'race' ? 'success' : 'ghost',
+    })
+    this.drawButton({
+      id: 'rankEndless',
+      x: 28 + tabWidth + tabGap,
+      y: tabY,
+      width: tabWidth,
+      height: 44,
+      label: '无尽榜',
+      variant: this.rankRunMode === 'endless' ? 'success' : 'ghost',
     })
 
     this.drawButton({
       id: 'closeRank',
       x: 28,
-      y: this.layout.height - this.layout.safeBottom - 82,
+      y: this.layout.height - this.layout.safeBottom - 134,
       width: this.layout.width - 56,
       height: 54,
       label: '关闭',
@@ -3248,6 +3698,13 @@ export class RaceCarGame {
     this.ctx.lineWidth = 1.5
     this.ctx.stroke()
 
+    if (button.id === 'ability' && button.payload) {
+      this.drawAbilityButtonContent(button, palette.text, button.payload as AbilityKind)
+      this.ctx.restore()
+      this.ctx.textBaseline = 'alphabetic'
+      return
+    }
+
     this.ctx.fillStyle = palette.text
     this.ctx.font = `800 ${button.width < 70 ? 13 : 16}px "Noto Sans SC", "Trebuchet MS", sans-serif`
     this.ctx.textAlign = 'center'
@@ -3260,6 +3717,282 @@ export class RaceCarGame {
     })
     this.ctx.restore()
     this.ctx.textBaseline = 'alphabetic'
+  }
+
+  private fitText(text: string, maxWidth: number): string {
+    if (this.ctx.measureText(text).width <= maxWidth) return text
+    let result = text
+    while (result.length > 1 && this.ctx.measureText(`${result}...`).width > maxWidth) {
+      result = result.slice(0, -1)
+    }
+    return `${result}...`
+  }
+
+  private drawAbilityButtonContent(button: Button, textColor: string, ability: AbilityKind): void {
+    const centerX = button.x + button.width / 2
+    const iconSize = Math.min(button.width * 0.56, button.height * 0.34, 46)
+    const iconY = button.y + button.height * 0.31
+    const lines = button.label.split('\n')
+    const name = lines[0] ?? ''
+    const charges = lines[1] ?? ''
+
+    this.drawAbilityIcon(ability, centerX, iconY, iconSize)
+
+    this.ctx.fillStyle = textColor
+    this.ctx.textAlign = 'center'
+    this.ctx.textBaseline = 'middle'
+    this.ctx.font = `900 ${button.width < 82 ? 13 : 15}px "Noto Sans SC", sans-serif`
+    this.ctx.fillText(name, centerX, button.y + button.height * 0.62)
+    this.ctx.font = '900 24px "Trebuchet MS", sans-serif'
+    this.ctx.fillText(charges, centerX, button.y + button.height * 0.82)
+  }
+
+  private drawAbilityIcon(ability: AbilityKind, x: number, y: number, size: number): void {
+    this.ctx.save()
+    this.ctx.translate(x, y)
+    switch (ability) {
+      case 'horn':
+        this.drawHornIcon(size)
+        break
+      case 'jump':
+        this.drawJumpIcon(size)
+        break
+      case 'hammer':
+        this.drawHammerSkillIcon(size)
+        break
+      case 'gun':
+        this.drawMachineGunIcon(size)
+        break
+      case 'cannon':
+        this.drawCannonSkillIcon(size)
+        break
+      case 'bomb':
+        this.drawBombIcon(size)
+        break
+      case 'missile':
+        this.drawMissileIcon(size)
+        break
+      case 'laser':
+        this.drawLaserIcon(size)
+        break
+    }
+    this.ctx.restore()
+  }
+
+  private drawAbilityIconBadge(ability: AbilityKind, x: number, y: number, size: number): void {
+    this.ctx.save()
+    this.ctx.fillStyle = 'rgba(255, 217, 94, 0.18)'
+    this.ctx.strokeStyle = 'rgba(255, 245, 190, 0.34)'
+    this.ctx.lineWidth = 1
+    this.ctx.beginPath()
+    this.ctx.arc(x, y, size * 0.54, 0, Math.PI * 2)
+    this.ctx.fill()
+    this.ctx.stroke()
+    this.ctx.restore()
+    this.drawAbilityIcon(ability, x, y, size * 0.72)
+  }
+
+  private drawHornIcon(size: number): void {
+    const s = size
+    this.ctx.fillStyle = '#7a4b14'
+    this.roundRect(-s * 0.42, -s * 0.09, s * 0.30, s * 0.18, 3)
+    this.ctx.fill()
+    this.ctx.fillStyle = '#d79028'
+    this.ctx.beginPath()
+    this.ctx.moveTo(-s * 0.12, -s * 0.16)
+    this.ctx.lineTo(s * 0.30, -s * 0.34)
+    this.ctx.quadraticCurveTo(s * 0.48, 0, s * 0.30, s * 0.34)
+    this.ctx.lineTo(-s * 0.12, s * 0.16)
+    this.ctx.closePath()
+    this.ctx.fill()
+    this.ctx.strokeStyle = '#4d2f0c'
+    this.ctx.lineWidth = Math.max(1.5, s * 0.045)
+    this.ctx.stroke()
+    this.ctx.strokeStyle = 'rgba(17, 24, 39, 0.72)'
+    this.ctx.lineWidth = Math.max(1.2, s * 0.032)
+    for (let i = 0; i < 2; i += 1) {
+      this.ctx.beginPath()
+      this.ctx.arc(s * (0.46 + i * 0.15), 0, s * (0.20 + i * 0.08), -0.55, 0.55)
+      this.ctx.stroke()
+    }
+  }
+
+  private drawJumpIcon(size: number): void {
+    const s = size
+    this.ctx.strokeStyle = '#111827'
+    this.ctx.lineWidth = Math.max(2, s * 0.07)
+    this.ctx.lineCap = 'round'
+    this.ctx.beginPath()
+    for (let i = 0; i < 5; i += 1) {
+      const px = -s * 0.30 + i * s * 0.15
+      const py = s * 0.24 - (i % 2) * s * 0.22
+      if (i === 0) this.ctx.moveTo(px, py)
+      else this.ctx.lineTo(px, py)
+    }
+    this.ctx.stroke()
+    this.ctx.strokeStyle = '#2563eb'
+    this.ctx.lineWidth = Math.max(2, s * 0.06)
+    this.ctx.beginPath()
+    this.ctx.arc(s * 0.04, s * 0.04, s * 0.34, Math.PI * 0.95, Math.PI * 1.82)
+    this.ctx.stroke()
+    this.ctx.fillStyle = '#2563eb'
+    this.ctx.beginPath()
+    this.ctx.moveTo(s * 0.34, -s * 0.30)
+    this.ctx.lineTo(s * 0.48, -s * 0.03)
+    this.ctx.lineTo(s * 0.18, -s * 0.08)
+    this.ctx.closePath()
+    this.ctx.fill()
+  }
+
+  private drawHammerSkillIcon(size: number): void {
+    this.ctx.save()
+    this.ctx.rotate(-0.55)
+    this.drawHammerIcon(size * 0.95)
+    this.ctx.restore()
+  }
+
+  private drawMachineGunIcon(size: number): void {
+    const s = size
+    this.ctx.fillStyle = '#1f2937'
+    this.roundRect(-s * 0.42, -s * 0.10, s * 0.52, s * 0.18, 3)
+    this.ctx.fill()
+    this.ctx.fillStyle = '#374151'
+    this.roundRect(s * 0.06, -s * 0.06, s * 0.36, s * 0.08, 2)
+    this.ctx.fill()
+    this.ctx.fillStyle = '#111827'
+    this.roundRect(-s * 0.04, s * 0.05, s * 0.13, s * 0.30, 2)
+    this.ctx.fill()
+    this.ctx.fillStyle = '#4b5563'
+    this.roundRect(-s * 0.34, s * 0.07, s * 0.22, s * 0.13, 2)
+    this.ctx.fill()
+    this.ctx.strokeStyle = '#111827'
+    this.ctx.lineWidth = Math.max(1.4, s * 0.035)
+    this.ctx.beginPath()
+    this.ctx.moveTo(-s * 0.08, s * 0.10)
+    this.ctx.quadraticCurveTo(-s * 0.02, s * 0.24, s * 0.10, s * 0.16)
+    this.ctx.stroke()
+    this.ctx.fillStyle = '#f59e0b'
+    this.ctx.beginPath()
+    this.ctx.moveTo(s * 0.47, -s * 0.02)
+    this.ctx.lineTo(s * 0.64, -s * 0.12)
+    this.ctx.lineTo(s * 0.58, s * 0.02)
+    this.ctx.lineTo(s * 0.66, s * 0.12)
+    this.ctx.lineTo(s * 0.48, s * 0.07)
+    this.ctx.closePath()
+    this.ctx.fill()
+  }
+
+  private drawCannonSkillIcon(size: number): void {
+    const s = size
+    this.ctx.save()
+    this.ctx.rotate(-0.18)
+    this.ctx.fillStyle = '#374151'
+    this.roundRect(-s * 0.38, -s * 0.12, s * 0.62, s * 0.24, 4)
+    this.ctx.fill()
+    this.ctx.fillStyle = '#111827'
+    this.roundRect(s * 0.18, -s * 0.16, s * 0.25, s * 0.32, 4)
+    this.ctx.fill()
+    this.ctx.restore()
+    this.ctx.fillStyle = '#111827'
+    this.ctx.beginPath()
+    this.ctx.arc(-s * 0.24, s * 0.24, s * 0.13, 0, Math.PI * 2)
+    this.ctx.arc(s * 0.10, s * 0.24, s * 0.13, 0, Math.PI * 2)
+    this.ctx.fill()
+    this.ctx.fillStyle = '#f59e0b'
+    this.ctx.beginPath()
+    this.ctx.arc(s * 0.54, -s * 0.08, s * 0.10, 0, Math.PI * 2)
+    this.ctx.fill()
+  }
+
+  private drawBombIcon(size: number): void {
+    const s = size
+    this.ctx.fillStyle = '#111827'
+    this.ctx.beginPath()
+    this.ctx.arc(-s * 0.04, s * 0.08, s * 0.34, 0, Math.PI * 2)
+    this.ctx.fill()
+    this.ctx.fillStyle = '#f8fafc'
+    this.ctx.globalAlpha *= 0.55
+    this.ctx.beginPath()
+    this.ctx.arc(-s * 0.16, -s * 0.03, s * 0.08, 0, Math.PI * 2)
+    this.ctx.fill()
+    this.ctx.globalAlpha /= 0.55
+    this.ctx.strokeStyle = '#374151'
+    this.ctx.lineWidth = Math.max(2, s * 0.055)
+    this.ctx.beginPath()
+    this.ctx.moveTo(s * 0.16, -s * 0.18)
+    this.ctx.quadraticCurveTo(s * 0.30, -s * 0.36, s * 0.48, -s * 0.25)
+    this.ctx.stroke()
+    this.ctx.fillStyle = '#f59e0b'
+    this.ctx.beginPath()
+    this.ctx.moveTo(s * 0.52, -s * 0.34)
+    this.ctx.lineTo(s * 0.61, -s * 0.18)
+    this.ctx.lineTo(s * 0.42, -s * 0.20)
+    this.ctx.closePath()
+    this.ctx.fill()
+  }
+
+  private drawMissileIcon(size: number): void {
+    const s = size
+    this.ctx.save()
+    this.ctx.rotate(-0.72)
+    this.ctx.fillStyle = '#e5e7eb'
+    this.roundRect(-s * 0.12, -s * 0.38, s * 0.24, s * 0.68, 6)
+    this.ctx.fill()
+    this.ctx.fillStyle = '#ef4444'
+    this.ctx.beginPath()
+    this.ctx.moveTo(-s * 0.12, -s * 0.38)
+    this.ctx.quadraticCurveTo(0, -s * 0.58, s * 0.12, -s * 0.38)
+    this.ctx.closePath()
+    this.ctx.fill()
+    this.ctx.fillStyle = '#2563eb'
+    this.ctx.beginPath()
+    this.ctx.moveTo(-s * 0.12, s * 0.12)
+    this.ctx.lineTo(-s * 0.30, s * 0.32)
+    this.ctx.lineTo(-s * 0.10, s * 0.28)
+    this.ctx.closePath()
+    this.ctx.fill()
+    this.ctx.beginPath()
+    this.ctx.moveTo(s * 0.12, s * 0.12)
+    this.ctx.lineTo(s * 0.30, s * 0.32)
+    this.ctx.lineTo(s * 0.10, s * 0.28)
+    this.ctx.closePath()
+    this.ctx.fill()
+    this.ctx.fillStyle = '#f97316'
+    this.ctx.beginPath()
+    this.ctx.moveTo(-s * 0.09, s * 0.30)
+    this.ctx.lineTo(0, s * 0.56)
+    this.ctx.lineTo(s * 0.09, s * 0.30)
+    this.ctx.closePath()
+    this.ctx.fill()
+    this.ctx.restore()
+  }
+
+  private drawLaserIcon(size: number): void {
+    const s = size
+    this.ctx.fillStyle = '#111827'
+    this.roundRect(-s * 0.42, -s * 0.16, s * 0.36, s * 0.32, 4)
+    this.ctx.fill()
+    this.ctx.fillStyle = '#38bdf8'
+    this.ctx.beginPath()
+    this.ctx.arc(-s * 0.06, 0, s * 0.16, 0, Math.PI * 2)
+    this.ctx.fill()
+    const gradient = this.ctx.createLinearGradient(0, 0, s * 0.58, 0)
+    gradient.addColorStop(0, 'rgba(56, 189, 248, 0.95)')
+    gradient.addColorStop(1, 'rgba(56, 189, 248, 0.08)')
+    this.ctx.fillStyle = gradient
+    this.ctx.beginPath()
+    this.ctx.moveTo(s * 0.02, -s * 0.10)
+    this.ctx.lineTo(s * 0.62, -s * 0.20)
+    this.ctx.lineTo(s * 0.62, s * 0.20)
+    this.ctx.lineTo(s * 0.02, s * 0.10)
+    this.ctx.closePath()
+    this.ctx.fill()
+    this.ctx.strokeStyle = '#0ea5e9'
+    this.ctx.lineWidth = Math.max(1.2, s * 0.035)
+    this.ctx.beginPath()
+    this.ctx.moveTo(s * 0.04, 0)
+    this.ctx.lineTo(s * 0.60, 0)
+    this.ctx.stroke()
   }
 
   private buttonPalette(button: Button): { fill: string; stroke: string; text: string } {
@@ -3283,17 +4016,31 @@ export class RaceCarGame {
   }
 
   private roundRect(x: number, y: number, width: number, height: number, radius: number): void {
+    this.roundRectOn(this.ctx, x, y, width, height, radius)
+  }
+
+  private roundRectOn(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    radius: number,
+  ): void {
     const r = Math.min(radius, width / 2, height / 2)
-    this.ctx.beginPath()
-    this.ctx.moveTo(x + r, y)
-    this.ctx.arcTo(x + width, y, x + width, y + height, r)
-    this.ctx.arcTo(x + width, y + height, x, y + height, r)
-    this.ctx.arcTo(x, y + height, x, y, r)
-    this.ctx.arcTo(x, y, x + width, y, r)
-    this.ctx.closePath()
+    ctx.beginPath()
+    ctx.moveTo(x + r, y)
+    ctx.arcTo(x + width, y, x + width, y + height, r)
+    ctx.arcTo(x + width, y + height, x, y + height, r)
+    ctx.arcTo(x, y + height, x, y, r)
+    ctx.arcTo(x, y, x + width, y, r)
+    ctx.closePath()
   }
 
   private shareTitle(): string {
+    if (this.isEndlessRun()) {
+      return `我在竞速小汽车无尽模式跑了 ${formatDistance(this.run.totalDistance)}，来挑战！`
+    }
     const result = this.run.result === 'win' ? formatResultTime(this.run.elapsedMs) : `阶段 ${this.run.highestStageReached}`
     return `我在竞速小汽车跑到 ${result}，来挑战！`
   }
