@@ -63,6 +63,14 @@ type HelpSection = {
   items: string[]
 }
 
+type RunRewardSettlementState =
+  | 'idle'
+  | 'pending'
+  | 'settled'
+  | 'rejected'
+  | 'failed'
+  | 'skipped'
+
 type HelpRow = {
   kind: 'title' | 'item' | 'gap'
   text: string
@@ -160,6 +168,7 @@ export class RaceCarGame {
   private profileLoaded = false
   private isStartingRun = false
   private lastRunReward: RunRewardResult | null = null
+  private runRewardSettlement: RunRewardSettlementState = 'idle'
   private activeHold: SpeedMode | null = null
   private activeHoldTouchId: number | null = null
   private lastFrameMs = 0
@@ -928,6 +937,7 @@ export class RaceCarGame {
     }
 
     if (this.debugVehicleBrand) {
+      this.runRewardSettlement = 'skipped'
       this.showNotice('测试局不提交成绩')
       return
     }
@@ -946,6 +956,7 @@ export class RaceCarGame {
     }
 
     const bestForMode = isEndless ? this.bestEndlessScore : this.bestScore
+    this.runRewardSettlement = 'pending'
     void this.adapter.submitScore({
       gameMode: this.run.gameMode,
       runId: this.run.runId,
@@ -958,7 +969,21 @@ export class RaceCarGame {
       reviveUsed: this.reviveUsedCount(),
       result,
     }).then((response) => {
-      if (!response?.runReward) return
+      if (!response) {
+        this.runRewardSettlement = 'failed'
+        return
+      }
+
+      if (!response.runReward) {
+        this.runRewardSettlement = response.accepted
+          ? 'settled'
+          : response.suspicious || response.reason === 'suspicious_score'
+            ? 'rejected'
+            : 'failed'
+        return
+      }
+
+      this.runRewardSettlement = 'settled'
       this.lastRunReward = response.runReward
       this.profile = {
         ...this.profile,
@@ -967,6 +992,8 @@ export class RaceCarGame {
       if (response.runReward.amount > 0) {
         this.showNotice(`比赛金币 +${response.runReward.amount}`)
       }
+    }).catch(() => {
+      this.runRewardSettlement = 'failed'
     })
   }
 
@@ -981,6 +1008,7 @@ export class RaceCarGame {
     this.mode = 'playing'
     this.rankOpened = false
     this.lastRunReward = null
+    this.runRewardSettlement = 'idle'
     this.player = this.createInitialPlayer()
     this.run = this.createInitialRun(gameMode)
     this.vehicles = []
@@ -3471,13 +3499,7 @@ export class RaceCarGame {
     const title = isEndless ? '无尽结束' : finished ? '冲线成功' : result === 'timeout' ? '时间到' : '本局结束'
     const elapsedMs = result === 'timeout' ? GAME_CONFIG.maxRunMs : this.run.elapsedMs
 
-    const rewardLine = this.lastRunReward
-      ? this.lastRunReward.amount > 0
-        ? `本局金币 +${this.lastRunReward.amount}`
-        : this.lastRunReward.capped
-          ? '本局金币已达今日上限'
-          : '本局暂无金币奖励'
-      : '金币结算中...'
+    const rewardLine = this.runRewardLine()
 
     const lines = isEndless
       ? [
@@ -3537,6 +3559,21 @@ export class RaceCarGame {
       label: '我的',
       variant: 'gold',
     })
+  }
+
+  private runRewardLine(): string {
+    if (this.runRewardSettlement === 'skipped') return '测试局不结算金币'
+    if (this.runRewardSettlement === 'rejected') return '成绩异常，金币未发放'
+    if (this.runRewardSettlement === 'failed') return '金币结算失败，请稍后再试'
+
+    if (!this.lastRunReward) {
+      return this.runRewardSettlement === 'settled' ? '本局暂无金币奖励' : '金币结算中...'
+    }
+
+    if (this.lastRunReward.amount > 0) return `本局金币 +${this.lastRunReward.amount}`
+    if (this.lastRunReward.alreadyClaimed) return '本局金币已领取'
+    if (this.lastRunReward.capped) return '本局金币已达今日上限'
+    return '本局暂无金币奖励'
   }
 
   private drawRankPanel(): void {

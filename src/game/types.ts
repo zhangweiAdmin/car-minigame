@@ -182,6 +182,7 @@ export type SubmitScoreResult = {
   accepted: boolean
   suspicious: boolean
   runReward?: RunRewardResult
+  reason?: string
 }
 
 export type CheckInResult = {
