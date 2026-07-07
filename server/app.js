@@ -51,8 +51,9 @@ const DATA_FILE = process.env.GAME_SERVER_DATA_FILE || path.join(__dirname, 'dat
 const WECHAT_APPID = process.env.WECHAT_APPID || process.env.APPID || process.env.MINIGAME_APPID || ''
 const WECHAT_APP_SECRET = process.env.WECHAT_APP_SECRET || process.env.WECHAT_SECRET || process.env.APPSECRET || ''
 const ALLOW_CLIENT_AUTH = process.env.ALLOW_CLIENT_AUTH === '1' || !WECHAT_APP_SECRET
+const DEFAULT_ENV_VERSION = normalizeEnvVersion(process.env.GAME_SERVER_DEFAULT_ENV || 'develop')
 
-let db = loadDb()
+let rootDb = loadDb()
 
 function loadEnv(filePath) {
   if (!fs.existsSync(filePath)) return
@@ -81,12 +82,32 @@ function numberFromEnv(keys, fallback) {
 function loadDb() {
   try {
     if (fs.existsSync(DATA_FILE)) {
-      return normalizeDb(JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')))
+      return normalizeRootDb(JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')))
     }
   } catch (error) {
     console.error('Failed to load db:', error)
   }
-  return normalizeDb({})
+  return normalizeRootDb({})
+}
+
+function normalizeRootDb(value) {
+  if (value.envs && typeof value.envs === 'object') {
+    const envs = {}
+    for (const [envVersion, envDb] of Object.entries(value.envs)) {
+      envs[normalizeEnvVersion(envVersion)] = normalizeDb(envDb || {})
+    }
+    return { envs }
+  }
+
+  const legacyDb = normalizeDb(value)
+  const hasLegacyData =
+    Object.keys(legacyDb.players).length > 0 ||
+    Object.keys(legacyDb.runs).length > 0 ||
+    Object.keys(legacyDb.sessions).length > 0 ||
+    legacyDb.coinLedger.length > 0
+  return {
+    envs: hasLegacyData ? { develop: legacyDb } : {},
+  }
 }
 
 function normalizeDb(value) {
@@ -101,8 +122,27 @@ function normalizeDb(value) {
 function saveDb() {
   fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true })
   const tempFile = `${DATA_FILE}.${process.pid}.tmp`
-  fs.writeFileSync(tempFile, JSON.stringify(db, null, 2))
+  fs.writeFileSync(tempFile, JSON.stringify(rootDb, null, 2))
   fs.renameSync(tempFile, DATA_FILE)
+}
+
+function normalizeEnvVersion(value) {
+  if (value === 'release') return 'release'
+  if (value === 'trial') return 'trial'
+  return 'develop'
+}
+
+function envDb(envVersion) {
+  const key = normalizeEnvVersion(envVersion)
+  if (!rootDb.envs[key]) rootDb.envs[key] = normalizeDb({})
+  return rootDb.envs[key]
+}
+
+function requestEnv(req, body = {}) {
+  const headerValue = Array.isArray(req.headers['x-game-env'])
+    ? req.headers['x-game-env'][0]
+    : req.headers['x-game-env']
+  return normalizeEnvVersion(body.envVersion || headerValue || DEFAULT_ENV_VERSION)
 }
 
 function dateKey(timestamp = Date.now()) {
@@ -152,12 +192,12 @@ function defaultPlayer(openid, now) {
   }
 }
 
-function ensurePlayer(openid, now = Date.now()) {
-  if (!db.players[openid]) {
-    db.players[openid] = defaultPlayer(openid, now)
+function ensurePlayer(store, openid, now = Date.now()) {
+  if (!store.players[openid]) {
+    store.players[openid] = defaultPlayer(openid, now)
   }
 
-  const player = db.players[openid]
+  const player = store.players[openid]
   const ownedVehicleIds = normalizeOwnedVehicleIds(player.ownedVehicleIds)
   player.lastLoginAt = now
   player.updatedAt = now
@@ -230,8 +270,8 @@ function dynamicMinAllowedMs(speedMultiplier) {
   return Math.max(45000, theoretical * 0.78 - 6000)
 }
 
-function upsertPlayerBest(openid, nextScore, now) {
-  const player = ensurePlayer(openid, now)
+function upsertPlayerBest(store, openid, nextScore, now) {
+  const player = ensurePlayer(store, openid, now)
   const oldScore = nextScore.gameMode === 'endless'
     ? {
         gameMode: 'endless',
@@ -296,12 +336,12 @@ function runRewardAmount(score) {
   return amount
 }
 
-function grantRunReward(player, openid, runId, score, now) {
+function grantRunReward(store, player, openid, runId, score, now) {
   const today = dateKey(now)
   const uniqueKey = `run:${openid}:${runId}`
   const currentBalance = Number(player.coinBalance || 0)
 
-  if (db.coinLedger.some((item) => item.uniqueKey === uniqueKey)) {
+  if (store.coinLedger.some((item) => item.uniqueKey === uniqueKey)) {
     return {
       amount: 0,
       coinBalance: currentBalance,
@@ -339,7 +379,7 @@ function grantRunReward(player, openid, runId, score, now) {
   player.runRewardCoinsToday = rewardCoinsToday + amount
   player.updatedAt = now
 
-  db.coinLedger.push({
+  store.coinLedger.push({
     openid,
     type: 'run_reward',
     amount,
@@ -397,7 +437,7 @@ function sendJson(res, status, data) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Game-Env',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
   })
   res.end(body)
@@ -428,11 +468,11 @@ function readJson(req) {
   })
 }
 
-function authenticate(req) {
+function authenticate(store, req) {
   const header = req.headers.authorization || ''
   const match = /^Bearer\s+(.+)$/i.exec(header)
   if (!match) throw httpError(401, 'missing_token')
-  const session = db.sessions[match[1]]
+  const session = store.sessions[match[1]]
   if (!session) throw httpError(401, 'invalid_token')
   session.updatedAt = Date.now()
   return session
@@ -449,6 +489,7 @@ async function route(req, res) {
     sendJson(res, 200, {
       ok: true,
       auth: WECHAT_APP_SECRET ? 'wechat' : 'client-fallback',
+      envs: Object.keys(rootDb.envs),
       time: Date.now(),
     })
     return
@@ -456,14 +497,17 @@ async function route(req, res) {
 
   if (req.method === 'POST' && requestUrl.pathname === '/api/login') {
     const body = await readJson(req)
+    const envVersion = requestEnv(req, body)
+    const store = envDb(envVersion)
     const resolved = await resolveOpenid(body, req.socket.remoteAddress || '')
     const now = Date.now()
-    const player = ensurePlayer(resolved.openid, now)
+    const player = ensurePlayer(store, resolved.openid, now)
     const token = crypto.randomBytes(32).toString('hex')
-    db.sessions[token] = {
+    store.sessions[token] = {
       openid: resolved.openid,
       sessionKey: resolved.sessionKey,
       authMode: resolved.authMode,
+      envVersion,
       createdAt: now,
       updatedAt: now,
     }
@@ -471,18 +515,21 @@ async function route(req, res) {
     sendJson(res, 200, {
       token,
       authMode: resolved.authMode,
+      envVersion,
       profile: publicProfile(player, now),
     })
     return
   }
 
-  const session = authenticate(req)
-  const openid = session.openid
   const body = req.method === 'POST' ? await readJson(req) : {}
+  const envVersion = requestEnv(req, body)
+  const store = envDb(envVersion)
+  const session = authenticate(store, req)
+  const openid = session.openid
 
   if (req.method === 'GET' && requestUrl.pathname === '/api/profile') {
     const now = Date.now()
-    const player = ensurePlayer(openid, now)
+    const player = ensurePlayer(store, openid, now)
     saveDb()
     sendJson(res, 200, publicProfile(player, now))
     return
@@ -490,14 +537,15 @@ async function route(req, res) {
 
   if (req.method === 'POST' && requestUrl.pathname === '/api/runs/start') {
     const now = Date.now()
-    const player = ensurePlayer(openid, now)
+    const player = ensurePlayer(store, openid, now)
     const runId = randomId('run')
     const gameMode = body.gameMode === 'endless' ? 'endless' : 'race'
     const vehicle = vehicleSnapshot(player)
     const nonce = crypto.randomBytes(12).toString('hex')
-    db.runs[runId] = {
+    store.runs[runId] = {
       _id: runId,
       openid,
+      envVersion,
       status: 'running',
       gameMode,
       nonce,
@@ -513,34 +561,34 @@ async function route(req, res) {
   }
 
   if (req.method === 'POST' && requestUrl.pathname === '/api/scores/submit') {
-    sendJson(res, 200, submitScore(openid, body))
+    sendJson(res, 200, submitScore(store, openid, body))
     return
   }
 
   if (req.method === 'POST' && requestUrl.pathname === '/api/check-in') {
-    sendJson(res, 200, claimDailyCheckIn(openid))
+    sendJson(res, 200, claimDailyCheckIn(store, openid))
     return
   }
 
   if (req.method === 'POST' && requestUrl.pathname === '/api/vehicles/purchase') {
-    sendJson(res, 200, purchaseVehicle(openid, body))
+    sendJson(res, 200, purchaseVehicle(store, openid, body))
     return
   }
 
   if (req.method === 'POST' && requestUrl.pathname === '/api/vehicles/equip') {
-    sendJson(res, 200, equipVehicle(openid, body))
+    sendJson(res, 200, equipVehicle(store, openid, body))
     return
   }
 
   throw httpError(404, 'not_found')
 }
 
-function submitScore(openid, event) {
+function submitScore(store, openid, event) {
   const now = Date.now()
   const runId = typeof event.runId === 'string' ? event.runId : ''
   if (!runId) return { accepted: false, reason: 'missing_run_id' }
 
-  const run = db.runs[runId]
+  const run = store.runs[runId]
   if (!run || run.openid !== openid) return { accepted: false, reason: 'invalid_run' }
 
   const eventGameMode = event.gameMode === 'endless' ? 'endless' : 'race'
@@ -606,20 +654,20 @@ function submitScore(openid, event) {
     return { accepted: false, reason: 'suspicious_score', suspicious: true }
   }
 
-  const player = upsertPlayerBest(openid, score, now)
-  const runReward = grantRunReward(player, openid, runId, score, now)
+  const player = upsertPlayerBest(store, openid, score, now)
+  const runReward = grantRunReward(store, player, openid, runId, score, now)
   saveDb()
   return { accepted: true, suspicious: false, runReward }
 }
 
-function claimDailyCheckIn(openid) {
+function claimDailyCheckIn(store, openid) {
   const now = Date.now()
   const today = dateKey(now)
   const yesterday = dateKey(now - 24 * 60 * 60 * 1000)
   const uniqueKey = `checkin:${openid}:${today}`
-  const player = ensurePlayer(openid, now)
+  const player = ensurePlayer(store, openid, now)
 
-  if (player.lastCheckInDateKey === today || db.coinLedger.some((item) => item.uniqueKey === uniqueKey)) {
+  if (player.lastCheckInDateKey === today || store.coinLedger.some((item) => item.uniqueKey === uniqueKey)) {
     return {
       accepted: false,
       amount: 0,
@@ -637,7 +685,7 @@ function claimDailyCheckIn(openid) {
   player.checkInStreak = nextStreak
   player.updatedAt = now
 
-  db.coinLedger.push({
+  store.coinLedger.push({
     openid,
     type: 'daily_check_in',
     amount,
@@ -656,11 +704,11 @@ function claimDailyCheckIn(openid) {
   }
 }
 
-function purchaseVehicle(openid, event) {
+function purchaseVehicle(store, openid, event) {
   const now = Date.now()
   const vehicleId = typeof event.vehicleId === 'string' ? event.vehicleId : ''
   const vehicle = VEHICLE_BRANDS.find((item) => item.id === vehicleId)
-  const player = ensurePlayer(openid, now)
+  const player = ensurePlayer(store, openid, now)
   const ownedVehicleIds = normalizeOwnedVehicleIds(player.ownedVehicleIds)
 
   if (!vehicle) {
@@ -702,7 +750,7 @@ function purchaseVehicle(openid, event) {
   }
 
   const uniqueKey = `purchase:${openid}:${vehicle.id}`
-  if (db.coinLedger.some((item) => item.uniqueKey === uniqueKey)) {
+  if (store.coinLedger.some((item) => item.uniqueKey === uniqueKey)) {
     return {
       accepted: false,
       coinBalance,
@@ -718,7 +766,7 @@ function purchaseVehicle(openid, event) {
   player.equippedVehicleId = ownedVehicleIds.includes(player.equippedVehicleId) ? player.equippedVehicleId : 'wuling'
   player.updatedAt = now
 
-  db.coinLedger.push({
+  store.coinLedger.push({
     openid,
     type: 'vehicle_purchase',
     amount: -vehicle.unlockCost,
@@ -736,9 +784,9 @@ function purchaseVehicle(openid, event) {
   }
 }
 
-function equipVehicle(openid, event) {
+function equipVehicle(store, openid, event) {
   const now = Date.now()
-  const player = ensurePlayer(openid, now)
+  const player = ensurePlayer(store, openid, now)
   const ownedVehicleIds = normalizeOwnedVehicleIds(player.ownedVehicleIds)
   const fallbackVehicleId = ownedVehicleIds.includes(player.equippedVehicleId) ? player.equippedVehicleId : 'wuling'
   const vehicleId = typeof event.vehicleId === 'string' ? event.vehicleId : fallbackVehicleId

@@ -28,6 +28,7 @@ npm run build
 
 - 好友同玩展示：开放数据域读取 `race_best_time` / `endless_best_distance`。
 - 后端存档：小游戏主域通过 `.env` 注入的服务地址调用 `server/` HTTP API。
+- 环境隔离：同一服务按 `develop` / `trial` / `release` 分数据命名空间，非正式版好友榜 key 自动加环境前缀。
 - 微信云函数链路已从主域调用中移除。
 
 上线前需要在微信开发者工具中把 `project.config.json` 的 `appid` 替换成真实“小游戏 AppID”。自建后端需要配置微信 `WECHAT_APP_SECRET`，否则服务会使用开发期客户端 ID 兜底登录。

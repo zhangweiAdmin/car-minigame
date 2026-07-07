@@ -33,9 +33,11 @@ export class WechatAdapter {
   private openDataContext: WechatMinigame.OpenDataContext | null = null
   private loginPromise: Promise<boolean> | null = null
   private readonly apiBaseUrl: string
+  private readonly envVersion: 'develop' | 'trial' | 'release'
 
   constructor(private readonly canvas: WechatMinigame.Canvas) {
     this.apiBaseUrl = this.normalizeApiBaseUrl(typeof __API_BASE_URL__ === 'string' ? __API_BASE_URL__ : '')
+    this.envVersion = this.normalizeEnvVersion(typeof __wxConfig !== 'undefined' ? __wxConfig?.envVersion : undefined)
     this.initOpenData()
     this.setupShare()
     void this.ensureApiSession()
@@ -199,11 +201,13 @@ export class WechatAdapter {
   }
 
   private scoreStorageKey(gameMode: RunMode): string {
-    return gameMode === 'endless' ? ENDLESS_SCORE_STORAGE_KEY : SCORE_STORAGE_KEY
+    const key = gameMode === 'endless' ? ENDLESS_SCORE_STORAGE_KEY : SCORE_STORAGE_KEY
+    return this.envScopedStorageKey(key)
   }
 
   private userCloudScoreKey(gameMode: RunMode): string {
-    return gameMode === 'endless' ? USER_CLOUD_ENDLESS_SCORE_KEY : USER_CLOUD_SCORE_KEY
+    const key = gameMode === 'endless' ? USER_CLOUD_ENDLESS_SCORE_KEY : USER_CLOUD_SCORE_KEY
+    return this.envScopedCloudKey(key)
   }
 
   private async callApi<T>(
@@ -243,7 +247,7 @@ export class WechatAdapter {
     const code = await this.wxLoginCode()
     const clientId = this.getClientId()
     try {
-      const result = await this.request<LoginResponse>('POST', '/api/login', { code, clientId })
+      const result = await this.request<LoginResponse>('POST', '/api/login', { code, clientId, envVersion: this.envVersion })
       if (!result?.token) return false
       this.storeToken(result.token)
       return true
@@ -276,6 +280,7 @@ export class WechatAdapter {
     const url = `${this.apiBaseUrl}${path}`
     const header: Record<string, string> = {
       'Content-Type': 'application/json',
+      'X-Game-Env': this.envVersion,
     }
     if (token) header.Authorization = `Bearer ${token}`
 
@@ -311,7 +316,7 @@ export class WechatAdapter {
 
   private getStoredToken(): string {
     try {
-      const token = wx?.getStorageSync<string>(API_TOKEN_STORAGE_KEY)
+      const token = wx?.getStorageSync<string>(this.envScopedStorageKey(API_TOKEN_STORAGE_KEY))
       return typeof token === 'string' ? token : ''
     } catch {
       return ''
@@ -320,7 +325,7 @@ export class WechatAdapter {
 
   private storeToken(token: string): void {
     try {
-      wx?.setStorageSync(API_TOKEN_STORAGE_KEY, token)
+      wx?.setStorageSync(this.envScopedStorageKey(API_TOKEN_STORAGE_KEY), token)
     } catch {
       // API will retry login on the next request.
     }
@@ -328,7 +333,7 @@ export class WechatAdapter {
 
   private clearStoredToken(): void {
     try {
-      wx?.removeStorageSync?.(API_TOKEN_STORAGE_KEY)
+      wx?.removeStorageSync?.(this.envScopedStorageKey(API_TOKEN_STORAGE_KEY))
     } catch {
       // Nothing else to clear.
     }
@@ -348,6 +353,20 @@ export class WechatAdapter {
 
   private normalizeApiBaseUrl(value: string): string {
     return value.replace(/\/+$/, '')
+  }
+
+  private normalizeEnvVersion(value: string | undefined): 'develop' | 'trial' | 'release' {
+    if (value === 'release') return 'release'
+    if (value === 'trial') return 'trial'
+    return 'develop'
+  }
+
+  private envScopedStorageKey(key: string): string {
+    return this.envVersion === 'release' ? key : `${key}_${this.envVersion}`
+  }
+
+  private envScopedCloudKey(key: string): string {
+    return this.envVersion === 'release' ? key : `${this.envVersion}_${key}`
   }
 
   private normalizeProfile(profile: PlayerProfile): PlayerProfile {
