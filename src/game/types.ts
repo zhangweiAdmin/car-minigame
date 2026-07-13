@@ -2,6 +2,7 @@ import type { Rect } from '../core/math'
 
 export type SpeedMode = 'slow' | 'cruise' | 'boost'
 export type RunMode = 'race' | 'endless'
+export type RankScope = 'friend' | 'group'
 export type SceneMode =
   | 'menu'
   | 'playing'
@@ -67,6 +68,7 @@ export type RunState = {
   result: RunResult | null
   runId: string | null
   highestStageReached: number
+  abilityHits: number
 }
 
 export type Vehicle = {
@@ -113,6 +115,18 @@ export type ButtonId =
   | 'color'
   | 'rankRace'
   | 'rankEndless'
+  | 'rankFriend'
+  | 'rankGroup'
+  | 'claimGroupReward'
+  | 'adRevive'
+  | 'doubleCoins'
+  | 'doubleCheckIn'
+  | 'doubleDailyTasks'
+  | 'adCoins'
+  | 'adSkillBoost'
+  | 'trialVehicle'
+  | 'claimDailyTasks'
+  | 'claimSkillBoost'
 
 export type Button = Rect & {
   id: ButtonId
@@ -169,6 +183,14 @@ export type PlayerProfile = {
   selectedColorId: string
   canCheckInToday: boolean
   checkInStreak: number
+  dailyTasks: DailyTaskSummary
+  canClaimSkillBoost: boolean
+  canClaimSkillBoostAd: boolean
+  skillBoostAvailable: boolean
+  skillBoostCharges: number
+  adCoinAmount: number
+  adCoinClaimsToday: number
+  adCoinDailyLimit: number
 }
 
 export type RunRewardResult = {
@@ -178,10 +200,101 @@ export type RunRewardResult = {
   alreadyClaimed?: boolean
 }
 
+export type RunRewardDoubleResult = {
+  accepted: boolean
+  amount: number
+  coinBalance: number
+  alreadyClaimed?: boolean
+  reason?: 'missing_run_id' | 'invalid_run' | 'run_not_finished' | 'no_run_reward' | 'already_claimed'
+}
+
+export type DailyTask = {
+  id: string
+  title: string
+  reward: number
+  completed: boolean
+  claimed: boolean
+}
+
+export type DailyTaskSummary = {
+  dateKey: string
+  completedCount: number
+  claimedCount: number
+  claimableAmount: number
+  tasks: DailyTask[]
+}
+
+export type DailyTaskClaimResult = {
+  accepted: boolean
+  amount: number
+  coinBalance: number
+  summary: DailyTaskSummary
+  alreadyClaimed?: boolean
+  reason?: 'already_claimed' | 'no_daily_task_reward'
+}
+
+export type SkillBoostClaimResult = {
+  accepted: boolean
+  coinBalance: number
+  canClaimSkillBoost: boolean
+  canClaimSkillBoostAd: boolean
+  skillBoostAvailable: boolean
+  skillBoostCharges: number
+  alreadyClaimed?: boolean
+  reason?: 'already_claimed'
+}
+
+export type StartRunResult = {
+  runId: string | null
+  skillBoostActive?: boolean
+  skillBoostBonusCharges?: number
+}
+
+export type AdCoinClaimResult = {
+  accepted: boolean
+  amount: number
+  coinBalance: number
+  adCoinClaimsToday: number
+  adCoinDailyLimit: number
+  reason?: 'daily_limit'
+}
+
+export type GroupContext = {
+  shareTicket: string
+  groupIdHash: string | null
+  resolved: boolean
+  reason?: string
+}
+
+export type GroupRankSummary = {
+  groupIdHash: string
+  dateKey: string
+  gameMode: RunMode
+  participantCount: number
+  myRank: number | null
+  rewardAmount: number
+  rewardClaimedAmount: number
+  rewardClaimableAmount: number
+}
+
+export type GroupRewardResult = {
+  accepted: boolean
+  amount: number
+  coinBalance: number
+  rank?: number | null
+  participantCount?: number
+  rewardClaimedAmount?: number
+  rewardClaimableAmount?: number
+  alreadyClaimed?: boolean
+  reason?: 'no_group' | 'not_ranked' | 'rank_not_rewarded' | 'already_claimed' | 'invalid_group'
+}
+
 export type SubmitScoreResult = {
   accepted: boolean
   suspicious: boolean
   runReward?: RunRewardResult
+  groupRank?: GroupRankSummary | null
+  dailyTasks?: DailyTaskSummary
   reason?: string
 }
 
@@ -191,6 +304,7 @@ export type CheckInResult = {
   coinBalance: number
   checkInStreak: number
   alreadyClaimed?: boolean
+  reason?: 'already_claimed' | 'no_check_in'
 }
 
 export type PurchaseVehicleResult = {
@@ -210,6 +324,7 @@ export type EquipVehicleResult = {
 export type ScorePayload = {
   gameMode: RunMode
   runId: string | null
+  groupIdHash?: string | null
   elapsedMs: number
   bestTimeMs: number
   distance: number
@@ -217,6 +332,7 @@ export type ScorePayload = {
   stageReached: number
   finished: boolean
   reviveUsed: number
+  abilityHits: number
   result: RunResult
 }
 

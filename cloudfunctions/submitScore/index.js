@@ -1,7 +1,9 @@
 const cloud = require('wx-server-sdk')
 
 const MAX_RUN_MS = 240000
-const MAX_REVIVE_USED = 2
+const MAX_ENDLESS_MS = 3600000
+const MAX_ENDLESS_DISTANCE = 1000000000
+const MAX_REVIVE_USED = 3
 const REVIVE_PENALTY_MS = 10000
 const RUN_REWARD_DAILY_LIMIT = 20
 const RUN_REWARD_DAILY_COIN_CAP = 1800
@@ -56,6 +58,8 @@ async function ensurePlayer(db, openid, now) {
 }
 
 function scoreRankMs(score) {
+  if (score.gameMode === 'endless') return -Number(score.distance || score.bestDistance || 0)
+
   if (score.finished) {
     return Number(score.bestTimeMs || score.elapsedMs || MAX_RUN_MS) + Number(score.reviveUsed || 0) * REVIVE_PENALTY_MS
   }
@@ -65,6 +69,12 @@ function scoreRankMs(score) {
 
 function shouldReplaceScore(oldScore, nextScore) {
   if (!oldScore) return true
+  if (nextScore.gameMode === 'endless') {
+    const nextDistance = Number(nextScore.distance || nextScore.bestDistance || 0)
+    const oldDistance = Number(oldScore.distance || oldScore.bestDistance || 0)
+    if (nextDistance !== oldDistance) return nextDistance > oldDistance
+    return Number(nextScore.elapsedMs || MAX_ENDLESS_MS) < Number(oldScore.elapsedMs || MAX_ENDLESS_MS)
+  }
   if (nextScore.finished && !oldScore.finished) return true
   if (!nextScore.finished && oldScore.finished) return false
   if (nextScore.finished && oldScore.finished) return scoreRankMs(nextScore) < scoreRankMs(oldScore)
@@ -84,12 +94,22 @@ function dynamicMinAllowedMs(speedMultiplier) {
 
 async function upsertPlayer(db, openid, nextScore, now) {
   const player = await ensurePlayer(db, openid, now)
-  const oldScore = {
-    finished: Boolean(player.bestFinished),
-    bestTimeMs: Number(player.bestTimeMs || MAX_RUN_MS),
-    stageReached: Number(player.bestStageReached || 1),
-    reviveUsed: Number(player.bestReviveUsed || 0),
-  }
+  const oldScore = nextScore.gameMode === 'endless'
+    ? {
+        gameMode: 'endless',
+        distance: Number(player.bestEndlessDistance || 0),
+        bestDistance: Number(player.bestEndlessDistance || 0),
+        elapsedMs: Number(player.bestEndlessElapsedMs || MAX_ENDLESS_MS),
+        reviveUsed: Number(player.bestEndlessReviveUsed || 0),
+        finished: true,
+      }
+    : {
+        gameMode: 'race',
+        finished: Boolean(player.bestFinished),
+        bestTimeMs: Number(player.bestTimeMs || MAX_RUN_MS),
+        stageReached: Number(player.bestStageReached || 1),
+        reviveUsed: Number(player.bestReviveUsed || 0),
+      }
   const shouldUpdateBest = shouldReplaceScore(oldScore, nextScore)
   const data = {
     lastScoreAt: now,
@@ -106,11 +126,18 @@ async function upsertPlayer(db, openid, nextScore, now) {
   if (!Number.isFinite(Number(player.checkInStreak))) data.checkInStreak = 0
 
   if (shouldUpdateBest) {
-    data.bestFinished = nextScore.finished
-    data.bestTimeMs = nextScore.bestTimeMs
-    data.bestStageReached = nextScore.stageReached
-    data.bestReviveUsed = nextScore.reviveUsed
-    data.bestRankScoreMs = nextScore.rankScoreMs
+    if (nextScore.gameMode === 'endless') {
+      data.bestEndlessDistance = nextScore.distance
+      data.bestEndlessElapsedMs = nextScore.elapsedMs
+      data.bestEndlessReviveUsed = nextScore.reviveUsed
+      data.bestEndlessRankScore = nextScore.rankScoreMs
+    } else {
+      data.bestFinished = nextScore.finished
+      data.bestTimeMs = nextScore.bestTimeMs
+      data.bestStageReached = nextScore.stageReached
+      data.bestReviveUsed = nextScore.reviveUsed
+      data.bestRankScoreMs = nextScore.rankScoreMs
+    }
   }
 
   await db.collection('players').doc(player._id).update({ data })
@@ -120,13 +147,16 @@ async function upsertPlayer(db, openid, nextScore, now) {
 async function upsertGroupScore(db, groupIdHash, openid, nextScore, now, runId) {
   if (!groupIdHash) return
 
-  const existing = await db.collection('group_scores').where({ groupIdHash, openid }).limit(1).get()
+  const existing = await db.collection('group_scores').where({ groupIdHash, openid, gameMode: nextScore.gameMode }).limit(1).get()
   const old = existing.data[0]
   const oldScore = old
     ? {
         finished: Boolean(old.finished),
+        gameMode: old.gameMode || 'race',
         bestTimeMs: Number(old.bestTimeMs || MAX_RUN_MS),
         elapsedMs: Number(old.elapsedMs || old.bestTimeMs || MAX_RUN_MS),
+        distance: Number(old.distance || 0),
+        bestDistance: Number(old.bestDistance || old.distance || 0),
         stageReached: Number(old.stageReached || 1),
         reviveUsed: Number(old.reviveUsed || 0),
       }
@@ -137,8 +167,11 @@ async function upsertGroupScore(db, groupIdHash, openid, nextScore, now, runId) 
   const data = {
     groupIdHash,
     openid,
+    gameMode: nextScore.gameMode,
     bestTimeMs: nextScore.bestTimeMs,
     elapsedMs: nextScore.elapsedMs,
+    distance: nextScore.distance,
+    bestDistance: nextScore.bestDistance,
     stageReached: nextScore.stageReached,
     finished: nextScore.finished,
     reviveUsed: nextScore.reviveUsed,
@@ -158,13 +191,16 @@ async function upsertGroupDailyScore(db, groupIdHash, openid, nextScore, now, ru
   if (!groupIdHash) return
 
   const today = dateKey(now)
-  const existing = await db.collection('group_daily_scores').where({ groupIdHash, dateKey: today, openid }).limit(1).get()
+  const existing = await db.collection('group_daily_scores').where({ groupIdHash, dateKey: today, openid, gameMode: nextScore.gameMode }).limit(1).get()
   const old = existing.data[0]
   const oldScore = old
     ? {
         finished: Boolean(old.finished),
+        gameMode: old.gameMode || 'race',
         bestTimeMs: Number(old.elapsedMs || MAX_RUN_MS),
         elapsedMs: Number(old.elapsedMs || MAX_RUN_MS),
+        distance: Number(old.distance || 0),
+        bestDistance: Number(old.bestDistance || old.distance || 0),
         stageReached: Number(old.stageReached || 1),
         reviveUsed: Number(old.reviveUsed || 0),
       }
@@ -177,8 +213,11 @@ async function upsertGroupDailyScore(db, groupIdHash, openid, nextScore, now, ru
     dateKey: today,
     openid,
     runId,
+    gameMode: nextScore.gameMode,
     finished: nextScore.finished,
     elapsedMs: nextScore.elapsedMs,
+    distance: nextScore.distance,
+    bestDistance: nextScore.bestDistance,
     reviveUsed: nextScore.reviveUsed,
     rankScoreMs: nextScore.rankScoreMs,
     stageReached: nextScore.stageReached,
@@ -194,6 +233,15 @@ async function upsertGroupDailyScore(db, groupIdHash, openid, nextScore, now, ru
 }
 
 function runRewardAmount(score) {
+  if (score.gameMode === 'endless') {
+    const distance = Number(score.distance || 0)
+    if (distance < 1000) return 0
+    if (distance >= 20000) return 120
+    if (distance >= 10000) return 90
+    if (distance >= 5000) return 60
+    return 30
+  }
+
   if (!score.finished && score.stageReached < 2 && score.elapsedMs < 30000) return 0
 
   if (!score.finished) {
@@ -302,39 +350,54 @@ exports.main = async (event = {}) => {
     }
   }
 
-  const elapsedMs = numberInRange(event.elapsedMs, 0, MAX_RUN_MS, MAX_RUN_MS)
+  const eventGameMode = event.gameMode === 'endless' ? 'endless' : 'race'
+  const gameMode = run.gameMode === 'endless' || run.gameMode === 'race' ? run.gameMode : eventGameMode
+  const elapsedMs = gameMode === 'endless'
+    ? numberInRange(event.elapsedMs, 0, MAX_ENDLESS_MS, 0)
+    : numberInRange(event.elapsedMs, 0, MAX_RUN_MS, MAX_RUN_MS)
+  const distance = numberInRange(event.distance, 0, MAX_ENDLESS_DISTANCE, 0)
+  const bestDistance = numberInRange(event.bestDistance, 0, MAX_ENDLESS_DISTANCE, distance)
   const stageReached = numberInRange(event.stageReached, 1, 3, 1)
   const reviveUsed = numberInRange(event.reviveUsed, 0, MAX_REVIVE_USED, 0)
-  const finished = Boolean(event.finished)
+  const finished = gameMode === 'endless' ? distance > 0 : Boolean(event.finished)
   const result = typeof event.result === 'string' ? event.result : finished ? 'win' : 'crash'
   const groupIdHash = typeof event.groupIdHash === 'string' ? event.groupIdHash : ''
   const vehicle = run.vehicle || { vehicleId: 'wuling', vehicleTier: 1, speedMultiplier: 1, colorId: 'cyan' }
   const minAllowedMs = dynamicMinAllowedMs(vehicle.speedMultiplier)
 
   const suspicious =
-    (finished && elapsedMs < minAllowedMs) ||
-    elapsedMs > MAX_RUN_MS + 1000 ||
+    (gameMode === 'race' && finished && elapsedMs < minAllowedMs) ||
+    (gameMode === 'race' && elapsedMs > MAX_RUN_MS + 1000) ||
+    (gameMode === 'endless' && (elapsedMs <= 0 || distance <= 0)) ||
     stageReached < 1 ||
     stageReached > 3 ||
     reviveUsed < 0 ||
     reviveUsed > MAX_REVIVE_USED
 
   const score = {
-    bestTimeMs: finished ? elapsedMs : MAX_RUN_MS,
+    gameMode,
+    bestTimeMs: gameMode === 'endless' ? elapsedMs : finished ? elapsedMs : MAX_RUN_MS,
     elapsedMs,
+    distance,
+    bestDistance,
     stageReached,
     finished,
     reviveUsed,
-    rankScoreMs: finished
-      ? elapsedMs + reviveUsed * REVIVE_PENALTY_MS
-      : MAX_RUN_MS + (3 - stageReached) * 60000 + reviveUsed * REVIVE_PENALTY_MS,
+    rankScoreMs: gameMode === 'endless'
+      ? -distance
+      : finished
+        ? elapsedMs + reviveUsed * REVIVE_PENALTY_MS
+        : MAX_RUN_MS + (3 - stageReached) * 60000 + reviveUsed * REVIVE_PENALTY_MS,
   }
 
   await db.collection('runs').doc(runId).update({
     data: {
       status: suspicious ? 'rejected' : 'finished',
+      gameMode,
       result,
       elapsedMs,
+      distance,
+      bestDistance,
       stageReached,
       finished,
       reviveUsed,

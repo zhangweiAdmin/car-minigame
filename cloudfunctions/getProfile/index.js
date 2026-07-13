@@ -5,14 +5,14 @@ cloud.init({
 })
 
 const VEHICLE_BRANDS = [
-  { id: 'wuling', tier: 1, name: '五菱宏光', badgeText: '五菱', speedMultiplier: 1, unlockCost: 0 },
-  { id: 'byd', tier: 2, name: '比亚迪', badgeText: 'BYD', speedMultiplier: 1.03, unlockCost: 300 },
-  { id: 'volkswagen', tier: 3, name: '大众', badgeText: 'VW', speedMultiplier: 1.06, unlockCost: 600 },
-  { id: 'lynkco', tier: 4, name: '领克', badgeText: 'LYNK', speedMultiplier: 1.09, unlockCost: 1000 },
-  { id: 'cadillac', tier: 5, name: '凯迪拉克', badgeText: 'CAD', speedMultiplier: 1.12, unlockCost: 1500 },
-  { id: 'audi', tier: 6, name: '奥迪', badgeText: 'AUDI', speedMultiplier: 1.15, unlockCost: 2400 },
-  { id: 'bmw', tier: 7, name: '宝马', badgeText: 'BMW', speedMultiplier: 1.18, unlockCost: 3600 },
-  { id: 'benz', tier: 8, name: '奔驰', badgeText: 'BENZ', speedMultiplier: 1.21, unlockCost: 5200 },
+  { id: 'wuling', tier: 1, name: '川岳', badgeText: '川岳', speedMultiplier: 1, unlockCost: 0 },
+  { id: 'byd', tier: 2, name: '星辙', badgeText: '星辙', speedMultiplier: 1.05, unlockCost: 300 },
+  { id: 'volkswagen', tier: 3, name: '诺驰', badgeText: '诺驰', speedMultiplier: 1.1, unlockCost: 600 },
+  { id: 'lynkco', tier: 4, name: '凌拓', badgeText: '凌拓', speedMultiplier: 1.16, unlockCost: 1000 },
+  { id: 'cadillac', tier: 5, name: '曜锋', badgeText: '曜锋', speedMultiplier: 1.22, unlockCost: 1500 },
+  { id: 'audi', tier: 6, name: '维霆', badgeText: '维霆', speedMultiplier: 1.29, unlockCost: 2400 },
+  { id: 'bmw', tier: 7, name: '擎霄', badgeText: '擎霄', speedMultiplier: 1.37, unlockCost: 3600 },
+  { id: 'benz', tier: 8, name: '宸曜', badgeText: '宸曜', speedMultiplier: 1.46, unlockCost: 5200 },
 ]
 const VEHICLE_IDS = VEHICLE_BRANDS.map((vehicle) => vehicle.id)
 

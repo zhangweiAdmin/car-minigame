@@ -1,6 +1,7 @@
 declare const wx: WechatMinigame.Wx | undefined
 declare const __wxConfig: { envVersion?: string } | undefined
 declare const __API_BASE_URL__: string | undefined
+declare const __REWARDED_VIDEO_AD_UNIT_ID__: string | undefined
 
 declare namespace WechatMinigame {
   type Callback<T = unknown> = (res: T) => void
@@ -48,12 +49,40 @@ declare namespace WechatMinigame {
     query?: string
   }
 
+  type EnterOptions = {
+    scene?: number
+    query?: Record<string, string>
+    shareTicket?: string
+    referrerInfo?: Record<string, unknown>
+  }
+
+  type GroupEnterInfoResult = {
+    errMsg?: string
+    encryptedData?: string
+    iv?: string
+    cloudID?: string
+  }
+
   type OpenDataContext = {
     canvas: Canvas
     postMessage(message: Record<string, unknown>): void
   }
 
   type RequestMethod = 'GET' | 'POST' | 'PUT' | 'DELETE'
+
+  type RewardedVideoAdCloseResult = {
+    isEnded?: boolean
+  }
+
+  type RewardedVideoAd = {
+    load?(): Promise<void>
+    show(): Promise<void>
+    onClose(callback: Callback<RewardedVideoAdCloseResult | undefined>): void
+    offClose?(callback: Callback<RewardedVideoAdCloseResult | undefined>): void
+    onError(callback: Callback<{ errMsg?: string; errCode?: number }>): void
+    offError?(callback: Callback<{ errMsg?: string; errCode?: number }>): void
+    destroy?(): void
+  }
 
   type RequestResult<T = unknown> = {
     data: T
@@ -78,18 +107,39 @@ declare namespace WechatMinigame {
     env?: { USER_DATA_PATH?: string }
     createCanvas(): Canvas
     createInnerAudioContext?(): InnerAudioContext
+    createRewardedVideoAd?(options: { adUnitId: string; multiton?: boolean }): RewardedVideoAd
     getSystemInfoSync(): SystemInfo
     onTouchStart(callback: Callback<TouchEvent>): void
     onTouchMove(callback: Callback<TouchEvent>): void
     onTouchEnd(callback: Callback<TouchEvent>): void
     onTouchCancel(callback: Callback<TouchEvent>): void
-    onShow?(callback: Callback<Record<string, unknown>>): void
+    onShow?(callback: Callback<EnterOptions>): void
     onHide?(callback: Callback<Record<string, unknown>>): void
-    getEnterOptionsSync?(): { scene?: number; query?: Record<string, string> }
+    getEnterOptionsSync?(): EnterOptions
     showShareMenu?(options?: Record<string, unknown>): void
     updateShareMenu?(options?: Record<string, unknown>): void
     onShareAppMessage?(callback: () => SharePayload): void
     shareAppMessage?(payload: SharePayload): void
+    vibrateShort?(options?: {
+      type?: 'light' | 'medium' | 'heavy'
+      success?: Callback
+      fail?: Callback
+      complete?: Callback
+    }): void
+    getGroupEnterInfo?(options: {
+      allowSingleChat?: boolean
+      needGroupOpenID?: boolean
+      success?: Callback<GroupEnterInfoResult>
+      fail?: Callback
+      complete?: Callback
+    }): void
+    getShareInfo?(options: {
+      shareTicket: string
+      timeout?: number
+      success?: Callback<GroupEnterInfoResult>
+      fail?: Callback
+      complete?: Callback
+    }): void
     login?(options: {
       timeout?: number
       success?: Callback<{ code: string; errMsg?: string }>

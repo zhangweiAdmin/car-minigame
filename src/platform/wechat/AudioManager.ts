@@ -7,9 +7,15 @@ const HORN_SRC = 'assets/audio/horn.wav'
 const CRASH_SRC = 'assets/audio/crash.wav'
 const EXPLOSION_SRC = 'assets/audio/explosion.wav'
 const POWERUP_SRC = 'assets/audio/powerup.wav'
+const COINS_SRC = 'assets/audio/coins.wav'
 const HAMMER_SRC = 'assets/audio/hammer.wav'
 const BULLET_HIT_SRC = 'assets/audio/bullet_hit.wav'
 const CANNON_HIT_SRC = 'assets/audio/cannon_hit.wav'
+const JUMP_SRC = 'assets/audio/jump.wav'
+const BOMB_SRC = 'assets/audio/bomb.wav'
+const MISSILE_SRC = 'assets/audio/missile.wav'
+const LASER_SRC = 'assets/audio/laser.wav'
+const VICTORY_SRC = 'assets/audio/victory.wav'
 
 type DrivingAudioState = {
   isPlaying: boolean
@@ -25,9 +31,15 @@ export class AudioManager {
   private readonly crash: WechatMinigame.InnerAudioContext | null
   private readonly explosion: WechatMinigame.InnerAudioContext | null
   private readonly powerup: WechatMinigame.InnerAudioContext | null
+  private readonly coins: WechatMinigame.InnerAudioContext | null
   private readonly hammer: WechatMinigame.InnerAudioContext | null
   private readonly bulletHit: WechatMinigame.InnerAudioContext | null
   private readonly cannonHit: WechatMinigame.InnerAudioContext | null
+  private readonly jump: WechatMinigame.InnerAudioContext | null
+  private readonly bomb: WechatMinigame.InnerAudioContext | null
+  private readonly missile: WechatMinigame.InnerAudioContext | null
+  private readonly laser: WechatMinigame.InnerAudioContext | null
+  private readonly victory: WechatMinigame.InnerAudioContext | null
   private unlocked = false
   private enginePlaying = false
   private boostPlaying = false
@@ -40,9 +52,15 @@ export class AudioManager {
     this.crash = this.createOneShot(CRASH_SRC, 1.0)
     this.explosion = this.createOneShot(EXPLOSION_SRC, 1.0)
     this.powerup = this.createOneShot(POWERUP_SRC, 0.95)
+    this.coins = this.createOneShot(COINS_SRC, 0.98)
     this.hammer = this.createOneShot(HAMMER_SRC, 1.0)
     this.bulletHit = this.createOneShot(BULLET_HIT_SRC, 0.95)
     this.cannonHit = this.createOneShot(CANNON_HIT_SRC, 1.0)
+    this.jump = this.createOneShot(JUMP_SRC, 0.95)
+    this.bomb = this.createOneShot(BOMB_SRC, 1.0)
+    this.missile = this.createOneShot(MISSILE_SRC, 0.95)
+    this.laser = this.createOneShot(LASER_SRC, 0.9)
+    this.victory = this.createOneShot(VICTORY_SRC, 0.96)
   }
 
   unlock(): void {
@@ -112,6 +130,10 @@ export class AudioManager {
     this.playOneShot(this.powerup)
   }
 
+  playCoins(): void {
+    this.playOneShot(this.coins)
+  }
+
   playHammer(): void {
     this.playOneShot(this.hammer)
   }
@@ -122,6 +144,26 @@ export class AudioManager {
 
   playCannonHit(): void {
     this.playOneShot(this.cannonHit)
+  }
+
+  playJump(): void {
+    this.playOneShot(this.jump)
+  }
+
+  playBomb(): void {
+    this.playOneShot(this.bomb)
+  }
+
+  playMissile(): void {
+    this.playOneShot(this.missile)
+  }
+
+  playLaser(): void {
+    this.playOneShot(this.laser)
+  }
+
+  playVictory(): void {
+    this.playOneShot(this.victory)
   }
 
   private playOneShot(audio: WechatMinigame.InnerAudioContext | null): void {
@@ -163,9 +205,15 @@ export class AudioManager {
     this.crash?.destroy?.()
     this.explosion?.destroy?.()
     this.powerup?.destroy?.()
+    this.coins?.destroy?.()
     this.hammer?.destroy?.()
     this.bulletHit?.destroy?.()
     this.cannonHit?.destroy?.()
+    this.jump?.destroy?.()
+    this.bomb?.destroy?.()
+    this.missile?.destroy?.()
+    this.laser?.destroy?.()
+    this.victory?.destroy?.()
   }
 
   private createLoop(src: string, volume: number): WechatMinigame.InnerAudioContext | null {

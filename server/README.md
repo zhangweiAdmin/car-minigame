@@ -40,6 +40,21 @@ accidentally polluting production.
 - `GET /api/profile`
 - `POST /api/runs/start`
 - `POST /api/scores/submit`
+- `POST /api/runs/rewards/double`
+- `POST /api/groups/resolve`
+- `GET /api/groups/rank`
+- `POST /api/groups/rank-rewards/claim`
 - `POST /api/check-in`
+- `GET /api/daily-tasks`
+- `POST /api/daily-tasks/claim`
+- `POST /api/daily-skill-boost/claim`
 - `POST /api/vehicles/purchase`
 - `POST /api/vehicles/equip`
+
+Group challenge support does not require CloudBase functions. The mini game
+sends WeChat group encrypted data to `/api/groups/resolve`; the server decrypts
+it with the current login session key and stores only a hashed `groupIdHash`.
+
+Stage 5 operations are also settled server-side: run reward doubling is
+idempotent by `runId`, daily tasks are idempotent by player/date/task, and the
+daily skill boost is consumed by `/api/runs/start`.

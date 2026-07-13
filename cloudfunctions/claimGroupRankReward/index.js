@@ -12,11 +12,17 @@ function dateKey(timestamp = Date.now()) {
 }
 
 function rankScore(score) {
+  if (score.gameMode === 'endless') return -Number(score.distance || score.bestDistance || 0)
   if (score.finished) return Number(score.elapsedMs || score.bestTimeMs || MAX_RUN_MS) + Number(score.reviveUsed || 0) * REVIVE_PENALTY_MS
   return MAX_RUN_MS + (3 - Number(score.stageReached || 1)) * 60000 + Number(score.reviveUsed || 0) * REVIVE_PENALTY_MS
 }
 
 function sortScores(a, b) {
+  if ((a.gameMode || 'race') === 'endless' || (b.gameMode || 'race') === 'endless') {
+    const distanceDiff = Number(b.distance || b.bestDistance || 0) - Number(a.distance || a.bestDistance || 0)
+    if (distanceDiff !== 0) return distanceDiff
+    return Number(a.elapsedMs || MAX_RUN_MS) - Number(b.elapsedMs || MAX_RUN_MS)
+  }
   if (Boolean(a.finished) !== Boolean(b.finished)) return a.finished ? -1 : 1
   if (rankScore(a) !== rankScore(b)) return rankScore(a) - rankScore(b)
   if (Number(a.elapsedMs || a.bestTimeMs || MAX_RUN_MS) !== Number(b.elapsedMs || b.bestTimeMs || MAX_RUN_MS)) {
@@ -66,6 +72,7 @@ exports.main = async (event = {}) => {
   const now = Date.now()
   const today = dateKey(now)
   const groupIdHash = typeof event.groupIdHash === 'string' ? event.groupIdHash : ''
+  const gameMode = event.gameMode === 'endless' ? 'endless' : 'race'
 
   if (!groupIdHash) {
     return {
@@ -77,7 +84,7 @@ exports.main = async (event = {}) => {
   }
 
   const player = await ensurePlayer(db, openid, now, wxContext.ENV)
-  const result = await db.collection('group_daily_scores').where({ groupIdHash, dateKey: today }).limit(100).get()
+  const result = await db.collection('group_daily_scores').where({ groupIdHash, dateKey: today, gameMode }).limit(100).get()
   const scores = result.data.sort(sortScores)
   const participantCount = scores.length
   const myIndex = scores.findIndex((score) => score.openid === openid)
@@ -95,7 +102,7 @@ exports.main = async (event = {}) => {
   const myScore = scores[myIndex]
   const rank = myIndex + 1
 
-  if (!myScore.finished) {
+  if (gameMode !== 'endless' && !myScore.finished) {
     return {
       accepted: false,
       amount: 0,
@@ -120,7 +127,7 @@ exports.main = async (event = {}) => {
 
   const existingReward = await db
     .collection('group_rank_rewards')
-    .where({ openid, groupIdHash, dateKey: today })
+    .where({ openid, groupIdHash, dateKey: today, gameMode })
     .limit(1)
     .get()
   const claimedAmount = Number(existingReward.data[0]?.claimedAmount || 0)
@@ -160,6 +167,7 @@ exports.main = async (event = {}) => {
         openid,
         groupIdHash,
         dateKey: today,
+        gameMode,
         claimedAmount: claimableAmount,
         bestClaimedRank: rank,
         participantCount,
@@ -174,9 +182,10 @@ exports.main = async (event = {}) => {
       type: 'group_rank_reward',
       amount,
       balanceAfter,
-      uniqueKey: `groupReward:${openid}:${groupIdHash}:${today}:${claimableAmount}`,
+      uniqueKey: `groupReward:${openid}:${groupIdHash}:${today}:${gameMode}:${claimableAmount}`,
       groupIdHash,
       dateKey: today,
+      gameMode,
       refId: myScore.runId,
       createdAt: now,
     },

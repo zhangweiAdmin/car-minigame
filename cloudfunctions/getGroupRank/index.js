@@ -11,6 +11,8 @@ function dateKey(timestamp = Date.now()) {
 }
 
 function scoreRankMs(score) {
+  if (score.gameMode === 'endless') return -Number(score.distance || score.bestDistance || 0)
+
   if (score.finished) {
     return Number(score.elapsedMs || score.bestTimeMs || MAX_RUN_MS) + Number(score.reviveUsed || 0) * REVIVE_PENALTY_MS
   }
@@ -19,6 +21,12 @@ function scoreRankMs(score) {
 }
 
 function sortScores(a, b) {
+  if ((a.gameMode || 'race') === 'endless' || (b.gameMode || 'race') === 'endless') {
+    const distanceDiff = Number(b.distance || b.bestDistance || 0) - Number(a.distance || a.bestDistance || 0)
+    if (distanceDiff !== 0) return distanceDiff
+    return Number(a.elapsedMs || MAX_RUN_MS) - Number(b.elapsedMs || MAX_RUN_MS)
+  }
+
   if (Boolean(a.finished) !== Boolean(b.finished)) return a.finished ? -1 : 1
   if (scoreRankMs(a) !== scoreRankMs(b)) return scoreRankMs(a) - scoreRankMs(b)
   if (Number(a.elapsedMs || a.bestTimeMs || MAX_RUN_MS) !== Number(b.elapsedMs || b.bestTimeMs || MAX_RUN_MS)) {
@@ -42,6 +50,7 @@ exports.main = async (event = {}) => {
   const openid = wxContext.OPENID
   const groupIdHash = typeof event.groupIdHash === 'string' ? event.groupIdHash : ''
   const today = typeof event.dateKey === 'string' ? event.dateKey : dateKey()
+  const gameMode = event.gameMode === 'endless' ? 'endless' : 'race'
 
   if (!groupIdHash) {
     return {
@@ -52,10 +61,10 @@ exports.main = async (event = {}) => {
     }
   }
 
-  const daily = await db.collection('group_daily_scores').where({ groupIdHash, dateKey: today }).limit(100).get()
+  const daily = await db.collection('group_daily_scores').where({ groupIdHash, dateKey: today, gameMode }).limit(100).get()
   const source = daily.data.length > 0
     ? daily.data
-    : (await db.collection('group_scores').where({ groupIdHash }).limit(100).get()).data
+    : (await db.collection('group_scores').where({ groupIdHash, gameMode }).limit(100).get()).data
   const scores = source.sort(sortScores)
   const participantCount = scores.length
   const rewardRanks = participantCount <= 5 ? [1] : [1, 2, 3]
@@ -67,7 +76,7 @@ exports.main = async (event = {}) => {
   if (myRank) {
     const reward = await db
       .collection('group_rank_rewards')
-      .where({ openid, groupIdHash, dateKey: today })
+      .where({ openid, groupIdHash, dateKey: today, gameMode })
       .limit(1)
       .get()
     alreadyClaimedAmount = Number(reward.data[0]?.claimedAmount || 0)
@@ -76,8 +85,11 @@ exports.main = async (event = {}) => {
   const items = scores.slice(0, 50).map((item, index) => ({
     rank: index + 1,
     name: `玩家${index + 1}`,
+    gameMode: item.gameMode || 'race',
     bestTimeMs: Number(item.bestTimeMs || item.elapsedMs || MAX_RUN_MS),
     elapsedMs: Number(item.elapsedMs || item.bestTimeMs || MAX_RUN_MS),
+    distance: Number(item.distance || item.bestDistance || 0),
+    bestDistance: Number(item.bestDistance || item.distance || 0),
     rankScoreMs: scoreRankMs(item),
     stageReached: Number(item.stageReached || 1),
     finished: Boolean(item.finished),

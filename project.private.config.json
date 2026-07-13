@@ -24,7 +24,7 @@
         {
           "name": "wuling",
           "pathName": "",
-          "query": "debugVehicle=lynkco",
+          "query": "",
           "scene": null,
           "launchMode": "defalut"
         }

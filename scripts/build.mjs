@@ -58,6 +58,12 @@ const env = {
   ...readEnvFile(resolve('server/.env')),
 }
 const apiBaseUrl = normalizeApiBaseUrl(env)
+const rewardedVideoAdUnitId = firstValue(env, [
+  'REWARDED_VIDEO_AD_UNIT_ID',
+  'WECHAT_REWARDED_VIDEO_AD_UNIT_ID',
+  'MINIGAME_REWARDED_VIDEO_AD_UNIT_ID',
+  'AD_UNIT_ID',
+])
 
 await build({
   entryPoints: ['src/main.ts'],
@@ -68,5 +74,6 @@ await build({
   legalComments: 'none',
   define: {
     __API_BASE_URL__: JSON.stringify(apiBaseUrl),
+    __REWARDED_VIDEO_AD_UNIT_ID__: JSON.stringify(rewardedVideoAdUnitId),
   },
 })
